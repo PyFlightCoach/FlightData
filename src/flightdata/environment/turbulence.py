@@ -176,7 +176,7 @@ def huber_lstsq(A: npt.NDArray, b: npt.NDArray, k: float = 1.5, iterations: int 
         r = b - A @ x
         s = 1.4826 * np.median(np.abs(r)) + 1e-6
         u = np.abs(r) / (k * s)
-        w = np.sqrt(np.where(u <= 1, 1, 1 / u))
+        w = np.sqrt(1 / np.maximum(u, 1))  # Huber: 1 inside k·s, k·s/|r| outside
     return x
 
 
