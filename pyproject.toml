@@ -1,6 +1,6 @@
 [project]
 name = "flightdata"
-version = "1.0.2"
+version = "1.0.3"
 description = "Python tools for handling flight data"
 readme = "README.md"
 authors = [{ name = "Thomas David", email = "thomasdavid0@gmail.com" }]
