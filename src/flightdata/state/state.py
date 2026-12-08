@@ -936,17 +936,17 @@ class State(Table):
         return np.pad(np.cumsum(self.rvel.x * self.dt), (1, 0))[:-1]
 
     def estimate_wind(self):
-        """This is a very rough estimate of the wind, it is based on the assumption that
-        on average the lateral component of alpha and beta is caused by the wind.
-        It will only work for flights with lots of different orientations.
-        It also assumes the wind is constant in time and space
+        """The mean horizontal wind, assuming the airspeed lies along the body x axis,
+        by least squares (flightdata.environment.wind_estimate). Returns the wind as a
+        Point and a confidence from 0 to 1, the information per sample in the
+        worst-seen direction. Assumes the wind is constant in time and space. For a
+        flight, add the manoeuvres' WindSums and solve those instead.
         """
-        body_slip = g.point.vector_rejection(self.vel, g.PX())
-        world_slip = self.att.transform_point(body_slip)
-        confidence = abs(g.point.vector_rejection(world_slip, g.PZ())) / abs(self.vel)
-        confidence = np.nan_to_num(confidence)
-        wind = (world_slip * confidence).sum() / (np.mean(confidence) * len(self))
-        return g.point.vector_rejection(wind, g.PZ()), np.mean(confidence)
+        from flightdata.environment.wind_estimate import WindSums
+
+        sums = WindSums.from_state(self)
+        x, y = sums.solve()
+        return g.Point(x, y, 0), sums.confidence
 
     def boundary_measure(
         self,
