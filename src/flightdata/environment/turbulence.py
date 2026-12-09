@@ -16,12 +16,16 @@ D_T(r) = (4/3)·C2·ε^(2/3)·r^(2/3).
 
 The structure sums for each State (normally a manoeuvre) are kept separately, so
 that the sums of a flight's manoeuvres can be added and the flight's EDR worked
-out from the pooled sums. See docs/plans/turbulence-intensity.md in FCScoreFuture.
+out from the pooled sums. ``flight_turbulence`` works the flight's value out from
+the whole sequence instead, so that straight lines are not cut at the figure
+boundaries, and gives a value for every flight with any usable data. See
+docs/plans/turbulence-intensity.md and docs/tasks/turbulence-missing-values.md in
+FCScoreFuture.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal
 
 import geometry as g
@@ -56,6 +60,29 @@ CHANNEL_RATIO_LIMIT = 1.6  # isotropy check between the two channels
 
 CHANNELS = ("lateral", "normal")
 Channel = Literal["lateral", "normal"]
+
+MAX_GAP_STEPS = 3.0
+"""Consecutive States further apart than this many sample steps are separate blocks
+(a break in the sequence): steady runs and the force derivative do not cross a gap."""
+
+
+@dataclass(frozen=True)
+class SteadyCriteria:
+    """What counts as straight, steady flight: the rate smoothed over
+    STEADY_SMOOTHING below max_rate, the speed above min_speed, for at least
+    min_duration."""
+
+    max_rate: float = STEADY_MAX_RATE  # rad/s
+    min_speed: float = STEADY_MIN_SPEED  # m/s
+    min_duration: float = STEADY_MIN_DURATION  # s
+
+
+STANDARD = SteadyCriteria()
+RELAXED = SteadyCriteria(max_rate=0.5, min_speed=12.0, min_duration=1.0)
+"""The fallback for a flight with no usable channel under STANDARD (rough flying or a
+rocking airframe). On the release-comparison F3A and IMAC flights with plenty of
+steady flight it reads about 8 % higher than STANDARD (10th-90th percentile ratio
+1.00-1.25), so it is only used when STANDARD gives nothing."""
 
 
 @dataclass
@@ -106,18 +133,50 @@ class Kinematics:
 
     @staticmethod
     def from_state(st: State) -> Kinematics:
-        t = st.t
-        att = st.att
-        vel = st.vel.data
-        rvel = st.rvel.data
+        return Kinematics.from_arrays(st.t, st.att.data, st.vel.data, st.rvel.data, st.z)
+
+    @staticmethod
+    def from_states(states: list[State]) -> list[Kinematics]:
+        """The Kinematics of consecutive States (normally a sequence's figures) joined
+        in time order, one for each block without a gap. A sample repeated where one
+        State ends and the next starts (or one within half a step of it) is kept
+        once."""
+        # in start order, so a sample two States share is taken from the earlier one
+        ordered = sorted((st for st in states if len(st) > 0), key=lambda st: st.t[0])
+        parts = [(st.t, st.att.data, st.vel.data, st.rvel.data, st.z) for st in ordered]
+        if not parts:
+            return []
+        t, att, vel, rvel, z = (np.concatenate(a) for a in zip(*parts))
+        order = np.argsort(t, kind="stable")
+        t, att, vel, rvel, z = t[order], att[order], vel[order], rvel[order], z[order]
+        steps = np.diff(t)
+        if len(steps) and np.any(steps > 0):
+            # a sample within half a step of the one before is a repeat of it
+            keep = np.r_[True, steps > 0.5 * np.median(steps[steps > 0])]
+            t, att, vel, rvel, z = t[keep], att[keep], vel[keep], rvel[keep], z[keep]
+        if len(t) < 2:
+            return [Kinematics.from_arrays(t, att, vel, rvel, z)]
+        steps = np.diff(t)
+        cuts = np.flatnonzero(steps > MAX_GAP_STEPS * np.median(steps)) + 1
+        edges = np.r_[0, cuts, len(t)]
+        return [
+            Kinematics.from_arrays(t[a:b], att[a:b], vel[a:b], rvel[a:b], z[a:b])
+            for a, b in zip(edges[:-1], edges[1:])
+        ]
+
+    @staticmethod
+    def from_arrays(t, att, vel, rvel, z) -> Kinematics:
+        """From times (n), attitude quaternion data (n, 4), body ground velocity (n, 3),
+        body rates (n, 3) and box z (n)."""
         ok = (
             np.all(np.isfinite(vel), axis=1)
             & np.all(np.isfinite(rvel), axis=1)
-            & np.all(np.isfinite(att.data), axis=1)
-            & np.isfinite(st.z)
+            & np.all(np.isfinite(att), axis=1)
+            & np.isfinite(z)
             & np.isfinite(t)
         )
-        t, vel, rvel, z, att = t[ok], vel[ok], rvel[ok], st.z[ok], att[ok]
+        t, vel, rvel, z = t[ok], vel[ok], rvel[ok], z[ok]
+        att = g.Quaternion(att[ok])
         if len(t) < 3:
             force = np.full((len(t), 3), np.nan)
         else:
@@ -205,21 +264,24 @@ def gust_residuals(kin: Kinematics, fit: AirDataFit):
     return by - Ay @ x, bz - Az @ x, V
 
 
-def steady_runs(kin: Kinematics) -> list[tuple[int, int]]:
-    """[start, stop) index pairs of straight, steady flight lasting at least 2 s:
-    the rate smoothed over 0.25 s is below 0.35 rad/s and the speed above 15 m/s."""
+def steady_runs(
+    kin: Kinematics, criteria: SteadyCriteria = STANDARD
+) -> list[tuple[int, int]]:
+    """[start, stop) index pairs of straight, steady flight (by default lasting at
+    least 2 s, the rate smoothed over 0.25 s below 0.35 rad/s and the speed above
+    15 m/s)."""
     if len(kin) < 2:
         return []
     dt = kin.dt
     k = max(1, round(STEADY_SMOOTHING / dt))
     k += 1 - k % 2  # odd, so the window is centred
     rate = np.convolve(kin.rate, np.ones(k) / k, mode="same")
-    mask = (rate < STEADY_MAX_RATE) & (
-        np.linalg.norm(kin.vel, axis=1) > STEADY_MIN_SPEED
+    mask = (rate < criteria.max_rate) & (
+        np.linalg.norm(kin.vel, axis=1) > criteria.min_speed
     )
     mask &= np.all(np.isfinite(kin.force), axis=1)
     edges = np.flatnonzero(np.diff(np.r_[0, mask.astype(int), 0]))
-    minlen = STEADY_MIN_DURATION / dt
+    minlen = criteria.min_duration / dt
     return [(s, e) for s, e in zip(edges[::2], edges[1::2]) if e - s >= minlen]
 
 
@@ -269,6 +331,8 @@ class TurbulenceEstimate:
     steady_duration: seconds of steady flight the sums came from.
     confidence: "high" when both channels were used and agree within ×1.6,
         otherwise "low".
+    criteria: "standard", or "relaxed" when the value comes from the RELAXED
+        steady criteria (flight_turbulence's last resort).
     """
 
     edr: float | None
@@ -276,6 +340,7 @@ class TurbulenceEstimate:
     normal: float
     steady_duration: float
     confidence: Literal["high", "low"]
+    criteria: Literal["standard", "relaxed"] = "standard"
 
     @property
     def gust_50m(self) -> float | None:
@@ -313,9 +378,11 @@ class TurbulenceSums:
         return TurbulenceSums.from_fit(kin, fit)
 
     @staticmethod
-    def from_fit(kin: Kinematics, fit: AirDataFit) -> TurbulenceSums:
+    def from_fit(
+        kin: Kinematics, fit: AirDataFit, criteria: SteadyCriteria = STANDARD
+    ) -> TurbulenceSums:
         ey, ez, V = gust_residuals(kin, fit)
-        runs = steady_runs(kin)
+        runs = steady_runs(kin, criteria)
         dt = kin.dt
         Sy, Ny = structure_sums(ey, runs, V, dt)
         Sz, Nz = structure_sums(ez, runs, V, dt)
@@ -345,19 +412,23 @@ class TurbulenceSums:
             return channel_edr(self.lateral_sum, self.lateral_count, self.separations)
         return channel_edr(self.normal_sum, self.normal_count, self.separations)
 
-    def estimate(self, channels: tuple[Channel, ...] = CHANNELS) -> TurbulenceEstimate:
+    def estimate(
+        self,
+        channels: tuple[Channel, ...] = CHANNELS,
+        min_steady_duration: float = MIN_STEADY_DURATION,
+    ) -> TurbulenceEstimate:
         """The flight's EDR from these sums.
 
         With both channels the EDR is their geometric mean; if they differ by more
         than ×1.6 the smaller is used and the confidence is low. With one channel
-        (AcroWRX uses the normal channel only) the confidence is low. Less than 30 s
-        of steady flight gives no value.
+        (AcroWRX uses the normal channel only) the confidence is low. Less than
+        min_steady_duration (30 s) of steady flight gives no value.
         """
         lateral = self.channel_edr("lateral")
         normal = self.channel_edr("normal")
         values = {"lateral": lateral, "normal": normal}
         used = [values[c] for c in channels if np.isfinite(values[c])]
-        if self.steady_duration < MIN_STEADY_DURATION or not used:
+        if self.steady_duration < min_steady_duration or not used:
             return TurbulenceEstimate(
                 None, lateral, normal, self.steady_duration, "low"
             )
@@ -392,3 +463,43 @@ class TurbulenceSums:
             float(data["steady_duration"]),
             np.array(data["separations"], float),
         )
+
+
+def flight_turbulence(
+    states: list[State], channels: tuple[Channel, ...] = CHANNELS
+) -> TurbulenceEstimate:
+    """A flight's turbulence from its flown States (normally the figures of the
+    sequence), taken over the whole sequence so that lines running from one figure
+    into the next are not cut.
+
+    Every flight with usable data gets a value:
+
+    1. STANDARD steady runs. With at least MIN_STEADY_DURATION (30 s) the confidence
+       follows ``TurbulenceSums.estimate``; with less, the value is kept with low
+       confidence. On the release-comparison F3A and IMAC flights 10 s of steady
+       flight gives a value within -29 % to +21 % of the whole flight's (10th-90th
+       percentile), 20 s within -20 % to +15 %.
+    2. If no channel has a value, RELAXED steady runs, with low confidence.
+
+    The edr is None only when neither gives a channel (no fit, or almost no data).
+    """
+    blocks = []
+    for kin in Kinematics.from_states(states):
+        fit = fit_air_data(kin) if len(kin) > 2 else None
+        if fit is not None:
+            blocks.append((kin, fit))
+
+    def estimate(criteria: SteadyCriteria) -> TurbulenceEstimate:
+        sums = TurbulenceSums.combine(
+            [TurbulenceSums.from_fit(kin, fit, criteria) for kin, fit in blocks]
+        )
+        return sums.estimate(channels, min_steady_duration=0.0)
+
+    est = estimate(STANDARD)
+    if est.edr is None and blocks:
+        relaxed = estimate(RELAXED)
+        if relaxed.edr is not None:
+            return replace(relaxed, confidence="low", criteria="relaxed")
+    if est.edr is not None and est.steady_duration < MIN_STEADY_DURATION:
+        return replace(est, confidence="low")
+    return est

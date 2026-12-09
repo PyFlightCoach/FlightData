@@ -310,3 +310,82 @@ def test_dict_round_trip():
     ):
         np.testing.assert_array_equal(getattr(a, name), getattr(b, name))
     assert b.steady_duration == 33.0
+
+
+# flight_turbulence: the whole sequence, a value for every flight with usable data
+
+
+def _figures(st: State, edges) -> list[State]:
+    """The State cut at the samples nearest these times, as a sequence's stored
+    figures are: each ends on the sample the next one starts with."""
+    t = st.t[np.clip(np.searchsorted(st.t, edges), 0, len(st) - 1)]
+    return [st[a:b] for a, b in itertools.pairwise(t)]
+
+
+def test_flight_value_matches_the_whole_state(gusty):
+    whole = TurbulenceSums.from_state(gusty).estimate()
+    est = turbulence.flight_turbulence([gusty])
+    assert est.edr == pytest.approx(whole.edr)
+    assert est.steady_duration == pytest.approx(whole.steady_duration)
+    assert est.confidence == whole.confidence == "high"
+    assert est.criteria == "standard"
+
+
+def test_lines_cut_at_figure_boundaries_are_kept(gusty):
+    """Figures that end in the middle of each line: per figure the halves are too
+    short to count, over the whole sequence they are whole again."""
+    period = 10.0  # an 8 s line and a 2 s turn
+    cuts = [i * period + c for i in range(len(legs())) for c in (1.5, 6.5)]
+    edges = [gusty.t[0], *cuts, gusty.t[-1]]
+    figures = _figures(gusty, edges)
+    per_figure = TurbulenceSums.combine([TurbulenceSums.from_state(f) for f in figures])
+    whole = TurbulenceSums.from_state(gusty)
+    est = turbulence.flight_turbulence(figures)
+    assert per_figure.steady_duration < 0.7 * whole.steady_duration
+    assert est.steady_duration == pytest.approx(whole.steady_duration, rel=0.02)
+    assert est.edr == pytest.approx(whole.estimate().edr, rel=0.05)
+
+
+def test_repeated_boundary_samples_are_kept_once(gusty):
+    figures = _figures(gusty, np.linspace(gusty.t[0], gusty.t[-1], 6))
+    kins = turbulence.Kinematics.from_states(figures)
+    assert len(kins) == 1
+    np.testing.assert_allclose(kins[0].t, gusty.t)
+
+
+def test_a_break_between_figures_makes_two_blocks(gusty):
+    """Steady runs and the force derivative do not cross a gap in time."""
+    first, second = gusty[0:60.0], gusty[70.0:]
+    kins = turbulence.Kinematics.from_states([second, first])  # any order
+    assert len(kins) == 2
+    assert kins[0].t[-1] < kins[1].t[0]
+    est = turbulence.flight_turbulence([first, second])
+    assert est.edr == pytest.approx(0.10, rel=0.25)
+
+
+def test_a_short_flight_still_gets_a_low_confidence_value(gusty):
+    short = gusty[0:20.0]
+    assert TurbulenceSums.from_state(short).estimate().edr is None
+    est = turbulence.flight_turbulence([short])
+    assert est.edr is not None
+    assert est.steady_duration < turbulence.MIN_STEADY_DURATION
+    assert est.confidence == "low"
+    assert est.criteria == "standard"
+
+
+def test_relaxed_criteria_when_standard_gives_nothing(gusty, monkeypatch):
+    """A flight where nothing passes the standard criteria (stood in for here by
+    criteria nothing can meet) falls back to the relaxed ones."""
+    monkeypatch.setattr(
+        turbulence, "STANDARD", turbulence.SteadyCriteria(max_rate=0.0)
+    )
+    est = turbulence.flight_turbulence([gusty])
+    assert est.criteria == "relaxed"
+    assert est.confidence == "low"
+    assert est.edr == pytest.approx(0.10, rel=0.25)
+
+
+def test_no_data_has_no_value():
+    est = turbulence.flight_turbulence([])
+    assert est.edr is None
+    assert est.confidence == "low"
