@@ -141,11 +141,9 @@ class Kinematics:
         in time order, one for each block without a gap. A sample repeated where one
         State ends and the next starts (or one within half a step of it) is kept
         once."""
-        parts = [
-            (st.t, st.att.data, st.vel.data, st.rvel.data, st.z)
-            for st in states
-            if len(st) > 0
-        ]
+        # in start order, so a sample two States share is taken from the earlier one
+        ordered = sorted((st for st in states if len(st) > 0), key=lambda st: st.t[0])
+        parts = [(st.t, st.att.data, st.vel.data, st.rvel.data, st.z) for st in ordered]
         if not parts:
             return []
         t, att, vel, rvel, z = (np.concatenate(a) for a in zip(*parts))
