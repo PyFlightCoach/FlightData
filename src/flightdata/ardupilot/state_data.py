@@ -108,6 +108,19 @@ class StateData:
             acc = None
         return StateData( att, rvel, pos, vel, acc)
 
+    def reduced(self, rate: float) -> StateData:
+        """Every field thinned to about ``rate`` Hz (see Field.reduced). The gyro and
+        accelerometer are averaged before they are thinned; the EKF outputs are already smooth."""
+        return StateData(
+            self.att.reduced(rate),
+            self.rvel.reduced(rate, smooth=True) if self.rvel is not None else None,
+            self.pos.reduced(rate),
+            self.vel.reduced(rate) if self.vel is not None else None,
+            self.acc.reduced(rate, smooth=True) if self.acc is not None else None,
+            self.start,
+            self.end,
+        )
+
     def slice(self, start: float, end: float) -> StateData:
         return StateData(
             self.att.slice(start, end),

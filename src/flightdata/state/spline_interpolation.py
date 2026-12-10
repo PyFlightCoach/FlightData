@@ -50,6 +50,10 @@ class SplineInputTooLong(ValueError):
 @dataclass
 class SplineState:
     MAX_SAMPLES = 2500
+    # Data over MAX_SAMPLES is first brought down to about this rate, the rate the analysis
+    # samples the splines at, so a fast log (attitude at 50 Hz or more) fits a figure of normal
+    # length and the limit is about 100 s of data whatever the logging rate.
+    REDUCED_RATE = 25.0
 
     rotation: RSpline
     translation: TSpline
@@ -81,6 +85,10 @@ class SplineState:
         auto_s=True,
         auto_s_cutoff_freq=5,
     ) -> SplineState:
+        if len(data.att.t) > SplineState.MAX_SAMPLES:
+            # Only data that would otherwise be refused is reduced, so the splines of data
+            # within the limit (and the scores from them) are unchanged.
+            data = data.reduced(SplineState.REDUCED_RATE)
         sample_count = len(data.att.t)
         if sample_count > SplineState.MAX_SAMPLES:
             raise SplineInputTooLong(
