@@ -8,7 +8,7 @@ from geometry.checks import assert_almost_equal, assert_equal
 from pytest import fixture, mark, raises
 
 from flightdata import State
-from flightdata.state.spline_interpolation import SplineState
+from flightdata.state.spline_interpolation import SplineInputTooLong, SplineState
 from flightdata.state.alignment import Alignment
 
 
@@ -108,13 +108,18 @@ def test_to_from_new_dict_with_splines():
 
 def test_create_splines_rejects_excessively_long_state():
     st = State(
-        time=g.Time.uniform(0.04, SplineState.MAX_SAMPLES + 1),
+        time=g.Time.from_t(np.arange(SplineState.MAX_SAMPLES + 1) * 0.04),
         pos=g.PX(np.arange(SplineState.MAX_SAMPLES + 1)),
         att=g.upright().tile(SplineState.MAX_SAMPLES + 1),
     )
 
-    with raises(ValueError, match="maximum is 2500"):
+    with raises(SplineInputTooLong, match="maximum is 2500") as info:
         st.create_splines()
+
+    assert isinstance(info.value, ValueError)
+    assert info.value.samples == SplineState.MAX_SAMPLES + 1
+    assert info.value.maximum == SplineState.MAX_SAMPLES
+    assert info.value.duration == 100.0
 
 
 def test_slice_with_splines():

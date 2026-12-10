@@ -28,6 +28,25 @@ def _with_gravity(
 
 
 
+class SplineInputTooLong(ValueError):
+    """The data is too long to fit splines to in reasonable time.
+
+    The smoothing fits take roughly cubic time in the number of samples (about
+    40 s for 100 s of 25 Hz attitude, 6 minutes for 200 s), so long windows are
+    refused rather than tying up a server worker. ``samples`` counts attitude
+    samples and ``duration`` is the window length in seconds.
+    """
+
+    def __init__(self, samples: int, maximum: int, duration: float):
+        self.samples = samples
+        self.maximum = maximum
+        self.duration = duration
+        super().__init__(
+            f"Refusing to build splines for {samples} samples ({duration:.0f} s); "
+            f"the maximum is {maximum}. Crop the input data before creating splines."
+        )
+
+
 @dataclass
 class SplineState:
     MAX_SAMPLES = 2500
@@ -64,10 +83,10 @@ class SplineState:
     ) -> SplineState:
         sample_count = len(data.att.t)
         if sample_count > SplineState.MAX_SAMPLES:
-            raise ValueError(
-                "Refusing to build splines for "
-                f"{sample_count} samples; the maximum is {SplineState.MAX_SAMPLES}. "
-                "Crop the input data before creating splines."
+            raise SplineInputTooLong(
+                sample_count,
+                SplineState.MAX_SAMPLES,
+                float(data.att.t[-1] - data.att.t[0]),
             )
 
         rspline = RSpline.independent(
