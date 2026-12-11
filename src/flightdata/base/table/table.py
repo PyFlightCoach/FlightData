@@ -626,20 +626,39 @@ class Table:
         
         data = np.vstack([st.to_numpy(False) for st in sts])
         order = data[:, 0].argsort()
+        data = data[order, :]
+
+        # The rows remove_duplicate_ts would keep: the first at each time. Selecting
+        # them before building the table gives the same table as from_numpy(data)
+        # .remove_duplicate_ts() without building the intermediate one.
+        _, rows = np.unique(data[:, 0], return_index=True)
+        start, stop = np.min(rows), np.max(rows) + 1
+        labels = LabelGroups.concat(*[st.labels for st in sts]).slice(
+            data[start, 0], data[stop - 1, 0] + data[stop - 1, 1]
+        )
         extra = {
-            k: np.concatenate([st.extra[k] for st in sts])[order]
+            k: np.concatenate([st.extra[k] for st in sts])[order][rows]
             for k in _common_extra(sts)
         }
 
-        return (
-            Cls.from_numpy(
-                data[order, :],
-                LabelGroups.concat(*[st.labels for st in sts]),
-                extra,
-            )
-            .remove_duplicate_ts()
-            .recalculate_dt()
-        )
+        _col = 0
+        _cons: list[g.GBase | None] = []
+        for con in Cls._constructs:
+            _data = data[:, _col : _col + len(con.cols)]
+            # lazy constructs are dropped, or the splice refused, by NaNs in any row
+            if np.any(np.isnan(_data)):
+                if not con.lazy:
+                    raise TableError(
+                        f"Construct {con.name} is not lazy but has NaN values in the data"
+                    )
+                _cons.append(None)
+            else:
+                _cons.append(con.type(_data[rows, :]))
+            _col += len(con.cols)
+
+        return Cls(
+            *_cons, labels=labels, **({"extra": extra} if extra else {})
+        ).recalculate_dt()
 
     def label(
         self,
