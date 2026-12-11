@@ -51,6 +51,17 @@ def _common_extra(tables: list[Table]) -> list[str]:
 
 
 @cache
+def _column_sources(cls: type) -> dict[str, tuple[str, int]]:
+    """Column name -> (construct name, column index), as Table.column_getters reads them
+    (a later construct wins a repeated column name)."""
+    return {
+        col: (con.name, i)
+        for con in cls._constructs
+        for i, col in enumerate(con.cols)
+    }
+
+
+@cache
 def _init_misc_fields(cls: type) -> tuple[str, ...]:
     """__init__ parameters after the constructs and labels, which replace() carries over."""
     return tuple(
@@ -270,8 +281,9 @@ class Table:
         )
 
     def __getattr__(self, name: str):
-        if name in self.columns:
-            return self.column_getters[name]()
+        source = _column_sources(type(self)).get(name)
+        if source is not None:  # as column_getters[name](), without building them all
+            return getattr(self, source[0]).data[:, source[1]]
         if self.labels is not None and name in self.labels.lgs:
             value = Slicer(name, self.labels[name], self)
             self.__dict__[name] = value
@@ -392,13 +404,20 @@ class Table:
         return type(self).interpolate is Table.interpolate
 
     def _row_slice(
-        self, t: npt.NDArray, istart: int, istop: int, head: bool, tail: bool
+        self,
+        t: npt.NDArray,
+        istart: int,
+        istop: int,
+        head: bool,
+        tail: bool,
+        labels: LabelGroups | None = None,
     ) -> Self:
         """self.interpolate(t) for t = [start?] + self.t[istart:istop+1] + [stop?].
 
         Interpolating at a recorded sample returns that sample unchanged, so the
         recorded rows are copied and only the inserted end rows are interpolated.
         Time is still interpolated, as it recalculates dt for the new rows.
+        The result has the given labels, or a copy of these labels if None.
         """
         constructs = []
         for con in self._constructs:
@@ -427,7 +446,9 @@ class Table:
                 parts.append(_interp_column(self.t, values, t[-1:]))
             extra[name] = np.concatenate(parts)
         return self.__class__(
-            *constructs, labels=self.labels.copy(), **self._extra_kwargs(extra)
+            *constructs,
+            labels=self.labels.copy() if labels is None else labels,
+            **self._extra_kwargs(extra),
         )
 
     def __getitem__(self, sli: Number | slice | npt.ArrayLike) -> Self:
@@ -459,8 +480,11 @@ class Table:
                 and self._row_slice_supported()
                 and sli[0] >= 0
             ):
-                return self._row_slice(sli, istart, istop, head, tail).label(
-                    self.labels.slice(np.min(sli), np.max(sli))
+                # the sliced labels as .label(sliced) would set them, without
+                # building the table twice
+                return self._row_slice(
+                    sli, istart, istop, head, tail,
+                    labels=LabelGroups(self.labels.slice(np.min(sli), np.max(sli)).lgs),
                 )
 
         if isinstance(sli, Number | np.ndarray | list):
