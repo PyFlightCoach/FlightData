@@ -370,7 +370,9 @@ class Table:
         return self.__dict__[key]
 
     def interpolate(self, t: float | npt.NDArray) -> Self:
-
+        interpolated = self._interpolate_rs(t)
+        if interpolated is not None:
+            return interpolated
         return self.__class__(
             *[
                 self._get_interpolator(con.name)(t)
@@ -485,13 +487,9 @@ class Table:
             times.append(self._get_interpolator("time")(stop))
         return g.Time.concatenate(times).t, istart, istop, head, tail
 
-    def _slice_rs(self, sli: slice) -> Self | None:
-        """self[sli] for a time slice through geometry's Rust table_slice_time, which builds
-        every construct of _row_slice in one call. None where _row_slice does not apply
-        or the kernel does not take the data; __getitem__ then goes on as before."""
-        if not self._row_slice_supported():
-            return None
-        t = self.t
+    def _rs_constructs(self) -> tuple[list, list[int]] | None:
+        """The construct data and interpolation kinds for geometry's Rust table kernels,
+        or None if a construct has no kernel interpolation."""
         cons, kinds = [], []
         for con in self._constructs:
             raw = getattr(self, con.raw_name)
@@ -504,6 +502,42 @@ class Table:
                 return None
             cons.append(raw.data)
             kinds.append(kind)
+        return cons, kinds
+
+    def _interpolate_rs(self, t: float | npt.NDArray) -> Self | None:
+        """Table.interpolate (construct by construct) through geometry's Rust
+        table_interpolate. None where the kernel does not take the times or the data
+        (outside the time range, NaN, not float64), so the caller's own code runs and
+        raises as before."""
+        x = np.atleast_1d(np.asarray(t, dtype=np.float64))
+        if x.ndim != 1:
+            return None
+        rc = self._rs_constructs()
+        if rc is None:
+            return None
+        arrays = _geometry_rs.table_interpolate(self.t, rc[0], rc[1], x)
+        if arrays is None:
+            return None
+        return self.__class__(
+            *[
+                None if data is None else con.type._new(data)
+                for con, data in zip(self._constructs, arrays)
+            ],
+            labels=self.labels.copy(),
+            **self._extra_kwargs(self._interp_extra(t)),
+        )
+
+    def _slice_rs(self, sli: slice) -> Self | None:
+        """self[sli] for a time slice through geometry's Rust table_slice_time, which builds
+        every construct of _row_slice in one call. None where _row_slice does not apply
+        or the kernel does not take the data; __getitem__ then goes on as before."""
+        if not self._row_slice_supported():
+            return None
+        rc = self._rs_constructs()
+        if rc is None:
+            return None
+        cons, kinds = rc
+        t = self.t
         r = _geometry_rs.table_slice_time(
             t,
             cons,

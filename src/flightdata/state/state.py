@@ -195,6 +195,9 @@ class State(Table):
                 **self._extra_kwargs(self._interp_extra(t)),
             )
         else:
+            interpolated = self._interpolate_rs(t)
+            if interpolated is not None:
+                return interpolated
             return self.__class__(
                 *[
                     self._get_interpolator(con.name)(t)
