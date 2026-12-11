@@ -1,12 +1,16 @@
 """flightdata.state.dtw against the fastdtw package it replaces: bitwise the same."""
 
+import importlib
+
 import numpy as np
 import pytest
+from scipy.spatial.distance import euclidean
 
 from flightdata.state import dtw
 
-fastdtw_pkg = pytest.importorskip("fastdtw.fastdtw")
-euclidean = pytest.importorskip("scipy.spatial.distance").euclidean
+# the pure-Python module Alignment.align used (the root test dependency group installs
+# fastdtw); `import fastdtw.fastdtw as x` would bind the function the package re-exports
+fastdtw_pkg = importlib.import_module("fastdtw.fastdtw")
 
 
 def _series(rng, n, k=3):
