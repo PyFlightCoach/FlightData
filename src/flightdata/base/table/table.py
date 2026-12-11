@@ -426,6 +426,14 @@ class Table:
                 constructs.append(None)
             elif con.name == "time":
                 constructs.append(self._get_interpolator("time")(t))
+            elif head and tail:
+                # both end rows in one call: linterp and slerp give each row
+                # bitwise what a call for that row alone gives. Keep the C-ordered
+                # copy of the recorded rows: np.concatenate follows the layout of its
+                # inputs, and a Fortran-ordered result sums rows in another order.
+                ends = self._get_interpolator(con.name)(t[[0, -1]])
+                body = con.type(raw.data[istart : istop + 1].copy())
+                constructs.append(con.type.concatenate([ends[:1], body, ends[1:]]))
             else:
                 parts = []
                 if head:
@@ -451,35 +459,52 @@ class Table:
             **self._extra_kwargs(extra),
         )
 
+    def _slice_t(self, sli: slice) -> tuple[npt.NDArray, int, int, bool, bool]:
+        """The times of self[sli] for a time slice: the recorded times in it, with the
+        start and stop added where they fall between samples. Also the first and last
+        recorded rows and whether start (head) and stop (tail) were added."""
+        start = sli.start if sli.start is not None else self.t[0]
+        istart = np.searchsorted(self.t, start, "left")
+        stop = sli.stop if sli.stop is not None else self.t[-1]
+        istop = np.searchsorted(self.t, stop, "right") - 1
+
+        times = []
+
+        head = start >= self.t[0] and start <= self.t[-1] and self.t[istart] != start
+        if head:
+            times.append(self._get_interpolator("time")(start))
+
+        times.append(self.time[istart : istop + 1])
+
+        tail = stop >= self.t[0] and stop <= self.t[-1] and self.t[istop] != stop
+        if tail:
+            times.append(self._get_interpolator("time")(stop))
+        return g.Time.concatenate(times).t, istart, istop, head, tail
+
+    def _row_slice_applies(self, t: npt.NDArray, istart: int, istop: int) -> bool:
+        """Whether self[sli] is built by _row_slice (from _slice_t's results)."""
+        return (
+            0 <= istart <= istop < len(self)
+            and self._row_slice_supported()
+            and t[0] >= 0
+        )
+
+    def slice_time(self, sli: slice) -> g.Time:
+        """self[sli].time for a time slice, without building the other constructs."""
+        t, istart, istop, _, _ = self._slice_t(sli)
+        if self._row_slice_applies(t, istart, istop):
+            return self._get_interpolator("time")(t)  # as _row_slice builds it
+        return self[sli].time
+
     def __getitem__(self, sli: Number | slice | npt.ArrayLike) -> Self:
 
         if isinstance(sli, Number) and (sli == 0 or sli == -1):
             return self.iloc[sli]
 
         if isinstance(sli, slice):
-            start = sli.start if sli.start is not None else self.t[0]
-            istart = np.searchsorted(self.t, start, "left")
-            stop = sli.stop if sli.stop is not None else self.t[-1]
-            istop = np.searchsorted(self.t, stop, "right") - 1
+            sli, istart, istop, head, tail = self._slice_t(sli)
 
-            sli = []
-
-            head = start >= self.t[0] and start <= self.t[-1] and self.t[istart] != start
-            if head:
-                sli.append(self._get_interpolator("time")(start))
-
-            sli.append(self.time[istart : istop + 1])
-
-            tail = stop >= self.t[0] and stop <= self.t[-1] and self.t[istop] != stop
-            if tail:
-                sli.append(self._get_interpolator("time")(stop))
-            sli = g.Time.concatenate(sli).t
-
-            if (
-                0 <= istart <= istop < len(self)
-                and self._row_slice_supported()
-                and sli[0] >= 0
-            ):
+            if self._row_slice_applies(sli, istart, istop):
                 # the sliced labels as .label(sliced) would set them, without
                 # building the table twice
                 return self._row_slice(

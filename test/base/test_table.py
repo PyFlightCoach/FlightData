@@ -314,3 +314,46 @@ def test_step_label(table: Table):
     
     assert step.labels.a.a0.start == 0
     assert step.labels.a.a0.stop == 6
+
+
+def _fortran_state(n=40):
+    from flightdata import State
+
+    rng = np.random.default_rng(5)
+    q = rng.normal(size=(n, 4))
+    q /= np.linalg.norm(q, axis=1)[:, None]
+    return State(
+        g.Time.from_t(np.cumsum(rng.uniform(0.02, 0.06, n))),
+        pos=g.Point(np.asfortranarray(rng.normal(size=(n, 3)))),
+        att=g.Quaternion(np.asfortranarray(q)),
+    )
+
+
+def test_time_slice_ends_match_row_by_row_interpolation():
+    """Slicing between samples at both ends interpolates both end rows in one call; that
+    must give the bytes and the C layout of interpolating each end row on its own."""
+    st = _fortran_state()
+    start, stop = (st.t[3] + st.t[4]) / 2, (st.t[30] + st.t[31]) / 2
+    sliced = st[start:stop]
+    for con in ("pos", "att"):
+        f = st._get_interpolator(con)
+        expected = np.concatenate([
+            f(np.array([start])).data,
+            getattr(st, con).data[4:31].copy(),
+            f(np.array([stop])).data,
+        ])
+        actual = getattr(sliced, con).data
+        assert actual.flags.c_contiguous
+        assert actual.tobytes() == expected.tobytes()
+
+
+def test_slice_time_matches_the_slice():
+    st = _fortran_state()
+    for start, stop in [
+        ((st.t[3] + st.t[4]) / 2, (st.t[30] + st.t[31]) / 2),
+        (st.t[3], st.t[30]),
+        (None, (st.t[9] + st.t[10]) / 2),
+        (st.t[0] - 1, st.t[-1] + 1),
+    ]:
+        expected = st[start:stop].time.data
+        assert st.slice_time(slice(start, stop)).data.tobytes() == expected.tobytes()

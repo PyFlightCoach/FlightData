@@ -21,19 +21,23 @@ class Slicer:
     def __contains__(self, name):
         return name in self.labels
 
+    def _bounds(self, name: str | Iterable[str]) -> tuple[float, float]:
+        if hasattr(name, "__iter__") and not isinstance(name, str):
+            name = list(name)
+            return self.labels[name[0]].start, self.labels[name[-1]].stop
+        return self.labels[name].start, self.labels[name].stop
+
     def extract(self, name: str | Iterable[str]):
         """
         TODO check contents of iterable are contiguous and handle non-contiguous case
         """
-        if hasattr(name, "__iter__") and not isinstance(name, str):
-            name = list(name)
-            start = self.labels[name[0]].start
-            stop = self.labels[name[-1]].stop
-        else:
-            start = self.labels[name].start
-            stop = self.labels[name].stop
-
+        start, stop = self._bounds(name)
         return self.data[start:stop]
+
+    def extract_time(self, name: str | Iterable[str]):
+        """extract(name).time, without building the other constructs."""
+        start, stop = self._bounds(name)
+        return self.data.slice_time(slice(start, stop))
 
     @property
     def value(self):
