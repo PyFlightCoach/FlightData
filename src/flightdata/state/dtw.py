@@ -7,6 +7,10 @@ is evaluated one anti-diagonal at a time with numpy instead of one cell at a tim
 Python, which gives the same result: every cell depends only on the cells above, to
 the left and diagonally before it, all on earlier anti-diagonals.
 
+The Rust kernel ``geometry._rs.fastdtw`` (geometry ``rust/src/dtw.rs``) runs the same
+algorithm and is used when it takes the arguments. The numpy code below is the reference
+and the fallback.
+
 The results are bitwise the same as the package's:
 
 * the cell distance is scipy's ``euclidean(u, v)``, that is
@@ -20,6 +24,7 @@ from __future__ import annotations
 
 import numpy as np
 import numpy.typing as npt
+from geometry import _rs as _geometry_rs
 
 type Path = list[tuple[int, int]]
 
@@ -30,6 +35,9 @@ def fastdtw(x: npt.ArrayLike, y: npt.ArrayLike, radius: int = 1) -> tuple[float,
     y = np.asanyarray(y, dtype="float")
     if x.ndim == y.ndim > 1 and x.shape[1] != y.shape[1]:
         raise ValueError("second dimension of x and y must be the same")
+    r = _geometry_rs.fastdtw(_rows(x), _rows(y), radius)
+    if r is not None:
+        return np.float64(r[0]), r[1]
     return _fastdtw(x, y, radius)
 
 
@@ -37,7 +45,15 @@ def dtw(x: npt.ArrayLike, y: npt.ArrayLike) -> tuple[float, Path]:
     """fastdtw.dtw(x, y, dist=euclidean): the exact warping path."""
     x = np.asanyarray(x, dtype="float")
     y = np.asanyarray(y, dtype="float")
+    r = _geometry_rs.fastdtw(_rows(x), _rows(y), None)
+    if r is not None:
+        return np.float64(r[0]), r[1]
     return _dtw(x, y, None)
+
+
+def _rows(x: npt.NDArray) -> npt.NDArray:
+    """x as (n, k) for the Rust kernel (geometry._rs.fastdtw): a 1-D series is one column."""
+    return x.reshape(len(x), 1) if x.ndim == 1 else x
 
 
 def _fastdtw(x: npt.NDArray, y: npt.NDArray, radius: int) -> tuple[float, Path]:
