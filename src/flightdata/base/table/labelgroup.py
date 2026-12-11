@@ -156,11 +156,14 @@ class LabelGroup:
         return self.filter(lambda v: v.intersects(time.t[0], time.t[-1] + time.dt[-1]))
 
     def slice(self, tstart: float, tstop: float):
-        return (
-            self.filter(lambda v: v.intersects(tstart, tstop))
-            .update(lambda v: v.slice(tstart, tstop))
-            .filter(lambda v: v.is_valid)
-        )
+        # in one pass: the labels that intersect, sliced, and kept if still valid
+        out = {}
+        for k, v in self.labels.items():
+            if v.start <= tstop and v.stop > tstart:  # v.intersects(tstart, tstop)
+                sliced = v.slice(tstart, tstop)
+                if sliced.start < sliced.stop:  # sliced.is_valid
+                    out[k] = sliced
+        return LabelGroup(out)
 
     def to_array(self, t: npt.NDArray):
         assert self.is_tesselated(t)

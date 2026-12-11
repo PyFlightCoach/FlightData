@@ -12,6 +12,7 @@ from typing import Annotated, ClassVar, Literal, Self
 
 import geometry as g
 import numpy as np
+from geometry import _rs as _geometry_rs
 import numpy.typing as npt
 import pandas as pd
 
@@ -27,6 +28,9 @@ default_interpolators = {
     "Air": "linterp",
     "Attack": "linterp",
 }
+
+# how geometry's Rust table_slice_time interpolates each default interpolator
+_rs_interp_kinds = {"linterp_recaclulate_dt": 0, "linterp": 1, "slerp": 2}
 
 
 class TableError(Exception):
@@ -481,6 +485,53 @@ class Table:
             times.append(self._get_interpolator("time")(stop))
         return g.Time.concatenate(times).t, istart, istop, head, tail
 
+    def _slice_rs(self, sli: slice) -> Self | None:
+        """self[sli] for a time slice through geometry's Rust table_slice_time, which builds
+        every construct of _row_slice in one call. None where _row_slice does not apply
+        or the kernel does not take the data; __getitem__ then goes on as before."""
+        if not self._row_slice_supported():
+            return None
+        t = self.t
+        cons, kinds = [], []
+        for con in self._constructs:
+            raw = getattr(self, con.raw_name)
+            if raw is None:
+                cons.append(None)
+                kinds.append(1)
+                continue
+            kind = _rs_interp_kinds.get(default_interpolators.get(type(raw).__name__))
+            if kind is None:
+                return None
+            cons.append(raw.data)
+            kinds.append(kind)
+        r = _geometry_rs.table_slice_time(
+            t,
+            cons,
+            kinds,
+            float(t[0] if sli.start is None else sli.start),
+            float(t[-1] if sli.stop is None else sli.stop),
+        )
+        if r is None:
+            return None
+        arrays, istart, istop, head, tail, first, last, lo, hi = r
+        extra = {}
+        for name, values in self.extra.items():
+            parts = []
+            if head:
+                parts.append(_interp_column(t, values, first))
+            parts.append(values[istart : istop + 1].copy())
+            if tail:
+                parts.append(_interp_column(t, values, last))
+            extra[name] = np.concatenate(parts)
+        return self.__class__(
+            *[
+                None if data is None else con.type._new(data)
+                for con, data in zip(self._constructs, arrays)
+            ],
+            labels=LabelGroups(self.labels.slice(lo, hi).lgs),
+            **self._extra_kwargs(extra),
+        )
+
     def _row_slice_applies(self, t: npt.NDArray, istart: int, istop: int) -> bool:
         """Whether self[sli] is built by _row_slice (from _slice_t's results)."""
         return (
@@ -502,6 +553,9 @@ class Table:
             return self.iloc[sli]
 
         if isinstance(sli, slice):
+            sliced = self._slice_rs(sli)
+            if sliced is not None:
+                return sliced
             sli, istart, istop, head, tail = self._slice_t(sli)
 
             if self._row_slice_applies(sli, istart, istop):
@@ -672,7 +726,51 @@ class Table:
         the time of the first table is preserved and the time of the last table is preserved
         if indeces are repeated the first table with that index is used, the others are ignored
         """
-        
+        spliced = Cls._splice_rs(sts)
+        if spliced is not None:
+            return spliced
+        return Cls._splice_py(sts)
+
+    @classmethod
+    def _splice_rs(Cls, sts: list[Table]) -> Self | None:
+        """Table.splice through geometry's Rust kernel (table_splice), which sorts, drops
+        repeated times and recalculates dt for all constructs in one call. None if the
+        kernel does not take the data (not float64)."""
+        cons = []
+        for con in Cls._constructs:
+            col = []
+            for st in sts:
+                raw = getattr(st, con.raw_name)
+                if raw is None and not con.lazy:
+                    raw = getattr(st, con.name)
+                col.append(None if raw is None else raw.data)
+            cons.append(col)
+        r = _geometry_rs.table_splice(cons)
+        if r is None:
+            return None
+        arrays, keep, label_start, label_stop = r
+        _cons: list[g.GBase | None] = []
+        for con, data in zip(Cls._constructs, arrays):
+            if data is None:
+                if not con.lazy:
+                    raise TableError(
+                        f"Construct {con.name} is not lazy but has NaN values in the data"
+                    )
+                _cons.append(None)
+            else:
+                _cons.append(con.type._new(data))
+        labels = LabelGroups.concat(*[st.labels for st in sts]).slice(
+            label_start, label_stop
+        )
+        extra = {
+            k: np.concatenate([st.extra[k] for st in sts])[keep]
+            for k in _common_extra(sts)
+        }
+        return Cls(*_cons, labels=labels, **({"extra": extra} if extra else {}))
+
+    @classmethod
+    def _splice_py(Cls, sts: list[Table]) -> Self:
+        """Table.splice in numpy, for data the Rust kernel does not take."""
         data = np.vstack([st.to_numpy(False) for st in sts])
         order = data[:, 0].argsort()
         data = data[order, :]

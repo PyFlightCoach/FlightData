@@ -71,7 +71,7 @@ class LabelGroups:
         return self.update(lambda v: v.intersect(t.t[0], t.t[-1] + t.dt[-1]))
 
     def slice(self, tstart: float, tstop: float):
-        return self.update(lambda v: v.slice(tstart, tstop))
+        return LabelGroups({k: v.slice(tstart, tstop) for k, v in self.lgs.items()})
 
     def scale(self, factor: float):
         return self.update(lambda l: l.scale(factor))

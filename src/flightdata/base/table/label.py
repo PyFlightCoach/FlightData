@@ -53,7 +53,7 @@ class Label:
         return Label(
             max(self.start, tstart),
             min(self.stop, tstop),
-            self.sublabels.slice(tstart, tstop),
+            self.sublabels.slice(tstart, tstop) if self.sublabels.lgs else LabelGroups({}),
         )
 
     def transfer(
