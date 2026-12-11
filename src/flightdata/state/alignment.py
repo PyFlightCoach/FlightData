@@ -78,8 +78,7 @@ class Alignment:
         """Perform a temporal alignment between two states. return the flown state with labels
         copied from the template along the warped path.
         """
-        from fastdtw.fastdtw import fastdtw
-        from scipy.spatial.distance import euclidean
+        from .dtw import fastdtw  # fastdtw.fastdtw(..., dist=euclidean), vectorised
 
         weights = weights or g.Point(1, 1.2, 0.5)
         tp_weights = tp_weights or g.Point(0.6, 0.6, 0.6)
@@ -104,7 +103,6 @@ class Alignment:
         distance, path = fastdtw(
             *Alignment.norm(tp.data, fl.data),            
             radius=len(flown) and len(template) if radius == "full" else radius,
-            dist=euclidean,
         )
         path = np.array(path)
         
