@@ -1,14 +1,17 @@
 //! The State model of flightdata-core: a flown or template State as columns, and the slicing
-//! semantics of FlightData's `Table` on it (FCScoreFuture docs/plans/rust-engine.md, stage 1b).
+//! semantics of FlightData's `Table` on it (FCScoreFuture docs/plans/rust-engine.md, stages 1b
+//! and 1c).
 //!
 //! `State` owns its columns; `StateView` borrows them (slices of the columns and the labels), so
 //! a binding can read numpy memory without copying (rule 4) and a host without Python can build
-//! a `State` itself. Every operation is a method of `StateView` and returns a new `State`; it
-//! follows `flightdata.base.table.Table` (and `flightdata.State`) operation by operation, on the
-//! kernels of `table.rs`, so its results are the bits of the Python it replaces:
+//! a `State` itself. A State is a table of four constructs (`pos`, `att`, `vel`, `rvel`): every
+//! operation of `StateView` is the operation of `tab::TabView` (the one implementation of
+//! Table's slicing semantics, which FlightData's Python `Table` calls through `flightdata._rs`)
+//! on those, so its results are the bits of the Python it replaces:
 //!
 //! - time slices (`Table.__getitem__` with a slice), with the labels clipped to the slice
-//!   (`slice_t`, `slice_label`, and `cut_time` for a caller that sets its own labels);
+//!   (`slice_t`, `slice_label`, and `cut_time` for a caller that sets its own labels); a slice
+//!   with no recorded row is unsupported here (a Table interpolates at its ends instead);
 //! - row selections (`Table.iloc[...]`: a list of rows, an integer slice, or fractional
 //!   positions), with the label rules of `_ILocer.int_items`;
 //! - interpolation at times (`Table.interpolate`, and `Table.__getitem__` with an array);
@@ -31,9 +34,10 @@
 use std::fmt;
 use std::sync::Arc;
 
-use geometry_kernels::{interp1, Q};
+use geometry_kernels::Q;
 
-use crate::table::{self as kt, Mat, Rows};
+use crate::table::Mat;
+use crate::tab::{ConView, Tab, TabView, LINEAR, SLERP};
 
 /// A point: x, y, z.
 pub type P = [f64; 3];
@@ -45,6 +49,8 @@ pub enum Kind {
     /// The input is wrong, with the message numpy or the Python code gave (an index out of
     /// bounds, an empty selection).
     Value,
+    /// A row index outside the table (numpy's IndexError).
+    Index,
     /// The kernels do not take these inputs (no recorded row in a slice, NaN rows, times
     /// outside the table); the Python code does, and a caller may fall back to it.
     Unsupported,
@@ -61,6 +67,10 @@ pub type Res<T> = Result<T, Error>;
 impl Error {
     pub fn value(msg: impl Into<String>) -> Self {
         Error { kind: Kind::Value, msg: msg.into() }
+    }
+
+    pub fn index(msg: impl Into<String>) -> Self {
+        Error { kind: Kind::Index, msg: msg.into() }
     }
 
     pub fn unsupported(msg: impl Into<String>) -> Self {
@@ -223,43 +233,12 @@ impl State {
 
     /// Table.splice(parts): the rows of the States sorted by time, a repeated time keeping the
     /// first State's row, dt recalculated, the labels concatenated and clipped to the spliced
-    /// rows, the extra columns every State has carried with the rows. Unsupported where a
-    /// construct has a NaN row (the State would drop or recompute it) or the widths of an extra
-    /// column differ.
+    /// rows, the extra columns every State has carried with the rows (`TabView::splice`).
+    /// Unsupported where a construct has a NaN row (the State would drop or recompute it) or the
+    /// widths of an extra column differ.
     pub fn splice(parts: &[StateView]) -> Res<State> {
-        let unsupported = || Error::unsupported("unsupported: splice");
-        let blocks: Vec<Vec<Option<Block>>> = parts.iter().map(|p| p.blocks().0).collect();
-        let cons: Vec<Vec<Option<Block>>> = (0..5).map(|c| blocks.iter().map(|b| b[c]).collect()).collect();
-        let r = kt::splice(&cons).ok_or_else(unsupported)?;
-        let sets: Vec<&[LabelGroup]> = parts.iter().map(|p| p.labels).collect();
-        let labels = slice_groups(&concat_groups(&sets), r.label_start, r.label_stop);
-        let mut state = assemble(r.cons, &[], labels)?;
-        // the extra columns every part has, in the first part's order (Table._common_extra)
-        let mut starts = Vec::with_capacity(parts.len());
-        let mut total = 0;
-        for p in parts {
-            starts.push(total);
-            total += p.len();
-        }
-        for e in parts.first().map_or(&[][..], |p| &p.extra[..]) {
-            let others: Vec<&ExtraView> = parts[1..].iter().filter_map(|p| p.extra.iter().find(|x| x.name == e.name)).collect();
-            if others.len() + 1 != parts.len() {
-                continue;
-            }
-            if others.iter().any(|x| x.width != e.width) {
-                return Err(unsupported());
-            }
-            let columns: Vec<&ExtraView> = std::iter::once(e).chain(others).collect();
-            let mut data = Vec::with_capacity(r.keep.len() * e.width);
-            for &k in &r.keep {
-                let k = k as usize;
-                let s = starts.partition_point(|&x| x <= k) - 1;
-                let row = k - starts[s];
-                data.extend_from_slice(&columns[s].data[row * e.width..(row + 1) * e.width]);
-            }
-            state.extra.push(Extra { name: Arc::from(e.name), width: e.width, vector: e.vector, data });
-        }
-        Ok(state)
+        let tabs: Vec<TabView> = parts.iter().map(StateView::tab).collect();
+        state_of(TabView::splice(&tabs)?)
     }
 }
 
@@ -279,49 +258,6 @@ pub enum Iloc {
     Slice(Option<f64>, Option<f64>),
 }
 
-/// The rows of one construct as the kernels read them, without copying.
-#[derive(Clone, Copy)]
-enum Block<'a> {
-    /// (n, 2): t and dt
-    Time(&'a [f64], &'a [f64]),
-    /// row-major, `cols` per row
-    Flat(&'a [f64], usize),
-}
-
-impl Rows for Block<'_> {
-    fn nrows(&self) -> usize {
-        match *self {
-            Block::Time(t, _) => t.len(),
-            Block::Flat(d, c) => d.len().checked_div(c).unwrap_or(0),
-        }
-    }
-
-    fn ncols(&self) -> usize {
-        match *self {
-            Block::Time(..) => 2,
-            Block::Flat(_, c) => c,
-        }
-    }
-
-    #[inline(always)]
-    fn at(&self, r: usize, c: usize) -> f64 {
-        match *self {
-            Block::Time(t, dt) => {
-                if c == 0 {
-                    t[r]
-                } else {
-                    dt[r]
-                }
-            }
-            Block::Flat(d, cols) => d[r * cols + c],
-        }
-    }
-}
-
-/// How each construct is interpolated (table.rs): time, then points and quaternions. The extra
-/// columns are linear.
-const KINDS: [u8; 5] = [0, 1, 2, 1, 1];
-
 fn points(m: &Mat) -> Vec<P> {
     m.data.as_chunks::<3>().0.to_vec()
 }
@@ -330,32 +266,22 @@ fn quats(m: &Mat) -> Vec<Q> {
     m.data.as_chunks::<4>().0.to_vec()
 }
 
-/// A State from the constructs the kernels return (time, pos, att, vel, rvel, then one for each
-/// extra column of `extra`), and the labels it is given. A construct the kernels dropped for NaN
-/// rows cannot be rebuilt here: the Python State would compute it, which is unsupported.
-fn assemble(cons: Vec<Option<Mat>>, extra: &[ExtraView], labels: Vec<LabelGroup>) -> Res<State> {
-    let mut c = cons.into_iter();
-    let tm = c.next().flatten().ok_or_else(|| Error::value("time"))?;
-    let mut con = |what: &str| c.next().flatten().ok_or_else(|| Error::unsupported(format!("unsupported: {what} has nan")));
+/// A State from a table of its four constructs. A construct the operation dropped (or the table
+/// never had) cannot be rebuilt here: the Python State would compute it, which is unsupported.
+fn state_of(tab: Tab) -> Res<State> {
+    let mut cons = tab.cons.into_iter();
+    let mut con = |what: &str| cons.next().flatten().ok_or_else(|| Error::unsupported(format!("unsupported: {what} has nan")));
     let (pos, att, vel, rvel) = (con("pos")?, con("att")?, con("vel")?, con("rvel")?);
-    let n = tm.nrows();
-    let extra = extra
-        .iter()
-        .map(|e| {
-            let m = con(e.name)?;
-            Ok(Extra { name: Arc::from(e.name), width: e.width, vector: e.vector, data: m.data })
-        })
-        .collect::<Res<Vec<Extra>>>()?;
     Ok(State {
-        t: (0..n).map(|i| tm.at(i, 0)).collect(),
-        dt: (0..n).map(|i| tm.at(i, 1)).collect(),
+        t: tab.t,
+        dt: tab.dt,
         pos: points(&pos),
         att: quats(&att),
         vel: points(&vel),
         rvel: points(&rvel),
         acc: None,
-        extra,
-        labels,
+        extra: tab.extra,
+        labels: tab.labels,
     })
 }
 
@@ -405,42 +331,36 @@ impl<'a> StateView<'a> {
             || self.att.iter().any(|q| q.iter().any(|x| x.is_nan()))
     }
 
-    /// The rows of the constructs and extra columns as the kernels read them, and the way each
-    /// is interpolated.
-    fn blocks(&self) -> (Vec<Option<Block<'a>>>, Vec<u8>) {
-        let (t, dt, pos, att, vel, rvel) = (self.t, self.dt, self.pos, self.att, self.vel, self.rvel);
-        let mut blocks: Vec<Option<Block<'a>>> = Vec::with_capacity(5 + self.extra.len());
-        blocks.push(Some(Block::Time(t, dt)));
-        blocks.push(Some(Block::Flat(pos.as_flattened(), 3)));
-        blocks.push(Some(Block::Flat(att.as_flattened(), 4)));
-        blocks.push(Some(Block::Flat(vel.as_flattened(), 3)));
-        blocks.push(Some(Block::Flat(rvel.as_flattened(), 3)));
-        let mut kinds = KINDS.to_vec();
-        for e in &self.extra {
-            blocks.push(Some(Block::Flat(e.data, e.width)));
-            kinds.push(1);
+    /// The State as a table of its four constructs, for the operations of `tab.rs`.
+    pub fn tab(&self) -> TabView<'a> {
+        let con = |kind, width, rows: &'a [f64]| ConView { kind, width, data: Some(rows) };
+        TabView {
+            t: self.t,
+            dt: self.dt,
+            cons: vec![
+                con(LINEAR, 3, self.pos.as_flattened()),
+                con(SLERP, 4, self.att.as_flattened()),
+                con(LINEAR, 3, self.vel.as_flattened()),
+                con(LINEAR, 3, self.rvel.as_flattened()),
+            ],
+            extra: self.extra.clone(),
+            labels: self.labels,
         }
-        (blocks, kinds)
     }
 
     // -------------------------------------------------------------------------- time slices
 
     /// self[start:stop], a time slice, with no labels: the State of the slice (the recorded rows
-    /// in it and the interpolated ends, `table::slice_time`) and the range of its times.
+    /// in it and the interpolated ends, `table::slice_time`) and the range of its times. A slice
+    /// with no recorded row is unsupported.
     pub fn cut_time(&self, start: f64, stop: f64) -> Res<Cut> {
-        let (blocks, kinds) = self.blocks();
-        let r = kt::slice_time(self.t, &blocks, &kinds, start, stop)
-            .ok_or_else(|| Error::unsupported(format!("unsupported: time slice {start} to {stop}")))?;
-        let (lo, hi) = (r.lo, r.hi);
-        Ok(Cut { state: assemble(r.cons, &self.extra, Vec::new())?, lo, hi })
+        let cut = self.tab().cut_time(start, stop, false)?;
+        Ok(Cut { state: state_of(cut.tab)?, lo: cut.lo, hi: cut.hi })
     }
 
     /// self[start:stop], a time slice, with the labels clipped to it (`LabelGroups.slice`).
     pub fn slice_t(&self, start: f64, stop: f64) -> Res<State> {
-        let cut = self.cut_time(start, stop)?;
-        let mut state = cut.state;
-        state.labels = slice_groups(self.labels, cut.lo, cut.hi);
-        Ok(state)
+        state_of(self.tab().slice_t(start, stop, false)?)
     }
 
     /// self.<group>[index]: the time slice of a label (Slicer.extract). Unsupported where the
@@ -454,114 +374,30 @@ impl<'a> StateView<'a> {
 
     // -------------------------------------------------------------------------- iloc
 
-    /// Python indexing of a row (negative from the end).
-    fn wrap(&self, i: i64) -> Res<usize> {
-        let n = self.len() as i64;
-        let j = if i < 0 { i + n } else { i };
-        if j < 0 || j >= n {
-            Err(Error::value(format!("index {i} is out of bounds for axis 0 with size {n}")))
-        } else {
-            Ok(j as usize)
-        }
-    }
-
-    /// The rows idx, the labels given and no acceleration: what _ILocer.int_items builds.
-    fn rows(&self, idx: &[usize], labels: Vec<LabelGroup>) -> State {
-        State {
-            t: idx.iter().map(|&i| self.t[i]).collect(),
-            dt: idx.iter().map(|&i| self.dt[i]).collect(),
-            pos: idx.iter().map(|&i| self.pos[i]).collect(),
-            att: idx.iter().map(|&i| self.att[i]).collect(),
-            vel: idx.iter().map(|&i| self.vel[i]).collect(),
-            rvel: idx.iter().map(|&i| self.rvel[i]).collect(),
-            acc: None,
-            extra: self
-                .extra
-                .iter()
-                .map(|e| Extra {
-                    name: Arc::from(e.name),
-                    width: e.width,
-                    vector: e.vector,
-                    data: idx.iter().flat_map(|&i| e.data[i * e.width..(i + 1) * e.width].iter().copied()).collect(),
-                })
-                .collect(),
-            labels,
-        }
-    }
-
-    /// _ILocer.int_items for a list of rows: the rows, labels sliced to
-    /// [t[min], t[max + 1 - 1] + dt[...]] with Python's negative indexing (a quirk kept).
+    /// _ILocer.int_items for a list of rows (see `TabView::iloc_list`).
     pub fn iloc_list(&self, raw: &[i64]) -> Res<State> {
-        let idx = raw.iter().map(|&i| self.wrap(i)).collect::<Res<Vec<usize>>>()?;
-        let start = *raw.iter().min().ok_or_else(|| Error::value("empty selection"))?;
-        let stop = *raw.iter().max().unwrap() + 1;
-        let (a, b) = (self.wrap(start)?, self.wrap(stop - 1)?);
-        let labels = slice_groups(self.labels, self.t[a], self.t[b] + self.dt[b]);
-        Ok(self.rows(&idx, labels))
+        state_of(self.tab().iloc_list(raw)?)
     }
 
-    /// _ILocer.int_items for an integer slice: the stop is kept (stop + 1), unless it is 0 or
-    /// None (then to the end).
+    /// _ILocer.int_items for an integer slice (see `TabView::iloc_slice`).
     pub fn iloc_slice(&self, start: Option<i64>, stop: Option<i64>) -> Res<State> {
-        let n = self.len() as i64;
-        let stop = match stop {
-            Some(s) if s != 0 => Some(s + 1),
-            _ => None,
-        };
-        let norm = |v: i64| -> i64 {
-            if v < 0 {
-                (v + n).max(0)
-            } else {
-                v.min(n)
-            }
-        };
-        let a = norm(start.unwrap_or(0));
-        let b = norm(stop.unwrap_or(n));
-        let idx: Vec<usize> = (a..b.max(a)).map(|i| i as usize).collect();
-        // labels: t[start] and t[stop - 1] + dt[stop - 1], start and stop as given (or 0, len)
-        let ls = start.unwrap_or(0);
-        let le = stop.unwrap_or(n);
-        let (la, lb) = (self.wrap(ls)?, self.wrap(le - 1)?);
-        let labels = slice_groups(self.labels, self.t[la], self.t[lb] + self.dt[lb]);
-        Ok(self.rows(&idx, labels))
+        state_of(self.tab().iloc_slice(start, stop)?)
     }
 
     /// Time.get_value: np.interp of the row index (negative from the end) into t, nan outside.
     pub fn time_at(&self, index: f64) -> f64 {
-        let n = self.len();
-        let index = if index < 0.0 { n as f64 + index } else { index };
-        if index < 0.0 || index > (n - 1) as f64 || index.is_nan() {
-            return f64::NAN;
-        }
-        let xp: Vec<f64> = (0..n).map(|i| i as f64).collect();
-        interp1(index, &xp, |k| self.t[k])
+        self.tab().time_at(index)
     }
 
     /// Table.iloc[selection].
     pub fn iloc(&self, sel: &Iloc) -> Res<State> {
-        match sel {
-            Iloc::Rows(v) => self.iloc_list(v),
-            Iloc::Slice(a, b) => {
-                let whole = |x: &Option<f64>| x.is_none_or(|v| v.fract() == 0.0);
-                if whole(a) && whole(b) {
-                    self.iloc_slice(a.map(|v| v as i64), b.map(|v| v as i64))
-                } else {
-                    let ta = a.map(|v| self.time_at(v)).unwrap_or(self.t[0]);
-                    let tb = b.map(|v| self.time_at(v)).unwrap_or(self.t[self.len() - 1]);
-                    self.slice_t(ta, tb)
-                }
-            }
-        }
+        state_of(self.tab().iloc(sel, false)?)
     }
 
     /// Table.iloc[positions] for a list of positions: whole rows, or, where any is fractional,
     /// the rows at those positions (`at_times` at their times).
     pub fn iloc_at(&self, positions: &[f64]) -> Res<State> {
-        if positions.iter().all(|v| v.fract() == 0.0) {
-            return self.iloc_list(&positions.iter().map(|&v| v as i64).collect::<Vec<i64>>());
-        }
-        let times: Vec<f64> = positions.iter().map(|&v| self.time_at(v)).collect();
-        self.at_times(&times)
+        state_of(self.tab().iloc_at(positions)?)
     }
 
     // -------------------------------------------------------------------------- interpolation
@@ -569,19 +405,13 @@ impl<'a> StateView<'a> {
     /// Table.interpolate(times): every construct at the times (inside the table's range), the
     /// labels unchanged.
     pub fn interpolate(&self, times: &[f64]) -> Res<State> {
-        let (blocks, kinds) = self.blocks();
-        let r = kt::interpolate(self.t, &blocks, &kinds, times)
-            .ok_or_else(|| Error::unsupported("unsupported: interpolation outside the table"))?;
-        assemble(r, &self.extra, self.labels.to_vec())
+        state_of(self.tab().interpolate(times)?)
     }
 
     /// Table.__getitem__ with an array of times: `interpolate`, the labels sliced to the first
     /// and last time.
     pub fn at_times(&self, times: &[f64]) -> Res<State> {
-        let mut state = self.interpolate(times)?;
-        let (lo, hi) = times.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &x| (a.min(x), b.max(x)));
-        state.labels = slice_groups(self.labels, lo, hi);
-        Ok(state)
+        state_of(self.tab().at_times(times)?)
     }
 
     // -------------------------------------------------------------------------- splice

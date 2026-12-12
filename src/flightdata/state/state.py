@@ -16,7 +16,7 @@ from schemas import fcj
 from flightdata import Environment, Flight, Flow, Origin
 from flightdata.ardupilot import Field, StateData
 from flightdata.base.table import Construct, Label, LabelGroups, Table
-from flightdata.base.table.table import _common_extra
+from flightdata.base.table.table import _TIME_ONLY, _common_extra
 from flightdata.state.spline_interpolation import SplineState
 
 
@@ -182,32 +182,9 @@ class State(Table):
             )
         return State(pos=transform.p, att=transform.q, **kwargs)
 
-    def _row_slice_supported(self) -> bool:
-        # Spline-backed states evaluate their constructs from the splines.
-        return self.splines is None and type(self).interpolate is State.interpolate
-
-    def interpolate(self, t: float | npt.NDArray) -> State:
-        if self.splines is not None:
-            return self.__class__(
-                self._get_interpolator("time")(t),
-                splines=self.splines,
-                labels=self.labels.copy(),
-                **self._extra_kwargs(self._interp_extra(t)),
-            )
-        else:
-            interpolated = self._interpolate_rs(t)
-            if interpolated is not None:
-                return interpolated
-            return self.__class__(
-                *[
-                    self._get_interpolator(con.name)(t)
-                    if getattr(self, con.raw_name) is not None
-                    else None
-                    for con in self._constructs
-                ],
-                labels=self.labels.copy(),
-                **self._extra_kwargs(self._interp_extra(t)),
-            )
+    def _rs_layout(self):
+        # a State backed by splines evaluates its constructs from them: only its time is sliced
+        return _TIME_ONLY if self.splines is not None else super()._rs_layout()
 
     def create_splines(
         self,

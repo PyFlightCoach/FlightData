@@ -1,18 +1,20 @@
-//! Reading a Python flightdata State into a `StateView` (FCScoreFuture
+//! Reading a Python flightdata table into a `TabView` or a `StateView` (FCScoreFuture
 //! docs/plans/rust-engine.md, rule 3). The `py` feature, off by default so that the portable
 //! build of the crate has no PyO3 and no numpy; every binding module (`flightdata._rs`,
-//! `scoring_core._rs`) reads a State through `read_state` and nowhere else.
+//! `scoring_core._rs`) reads a table through `read_table` or `read_state` and nowhere else.
 //!
-//! The arrays of a State are borrowed, not copied, when they are C-ordered float64, which the
-//! constructs of a flightdata State are; any other array (another dtype or layout, a list) is
+//! The arrays of a table are borrowed, not copied, when they are C-ordered float64, which the
+//! constructs of a flightdata table are; any other array (another dtype or layout, a list) is
 //! converted once. Time is the one construct stored as an (n, 2) matrix of t and dt: it is
 //! borrowed when its columns are contiguous (as `Time.from_t` builds it), and de-interleaved
 //! into two vectors otherwise.
 //!
-//! What is read: time, `pos`, `att`, `vel` and `rvel` (the properties of the State, so a
-//! construct it has not loaded is computed as the Python code would), the acceleration
-//! `acc` when asked, the extra columns asked for, and the labels asked for. Reading never
-//! changes the State, apart from the properties caching what they compute.
+//! What is read: time, the constructs the request names (an attribute of the table each, read
+//! as it is: a lazy construct a State has not computed is None, unless the attribute is the
+//! property that computes it), the extra columns and the labels asked for. `read_state` reads
+//! what scoring needs of a State: `pos`, `att`, `vel` and `rvel` (the properties, so a construct
+//! the State has not loaded is computed as the Python code would), the acceleration `acc` when
+//! asked. Reading never changes the table, apart from the properties caching what they compute.
 
 use numpy::ndarray::{ArrayView2, Axis};
 use numpy::{PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
@@ -21,6 +23,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use crate::state::{ExtraView, Label, LabelGroup, StateView};
+use crate::tab::{ConView, TabView, LINEAR, SLERP};
 
 /// Which labels of the State to read.
 #[derive(Clone, Debug, Default)]
@@ -33,16 +36,6 @@ pub enum Labels {
     /// only the labels `names` of the group `group`, in that order (a flown window's element
     /// labels by uid). Nothing is read for an empty list.
     Only { group: String, names: Vec<String> },
-}
-
-/// What `read_state` reads besides time and the constructs.
-#[derive(Clone, Debug, Default)]
-pub struct Request {
-    /// the acceleration (`State.acc`, computed from the velocity when the State has none)
-    pub acc: bool,
-    /// the names of the extra columns (`State.extra`)
-    pub extra: Vec<String>,
-    pub labels: Labels,
 }
 
 /// A float64 array that is borrowed from numpy where it can be and owned where it was copied.
@@ -70,11 +63,6 @@ impl<'py> Floats<'py> {
             Floats::Borrowed1(a) => a.as_array().to_slice().unwrap_or(&[]),
             Floats::Owned(v) => v,
         }
-    }
-
-    /// The rows as fixed-size rows, K columns having been checked.
-    fn rows<const K: usize>(&self) -> &[[f64; K]] {
-        self.flat().as_chunks::<K>().0
     }
 }
 
@@ -113,36 +101,92 @@ struct ExtraColumn<'py> {
     values: Floats<'py>,
 }
 
-/// A Python State read for a binding: it owns the borrows of the numpy arrays (and the
-/// copies of any that could not be borrowed) and the labels, and gives the `StateView` of them.
-pub struct PyState<'py> {
+/// A construct to read: the attribute of the table that holds it (a property that computes a lazy
+/// construct, or the raw attribute that is None until it is computed), how it is interpolated
+/// (`tab::LINEAR` or `tab::SLERP`), and the number of columns it must have, if it must.
+#[derive(Clone, Debug)]
+pub struct ConSpec {
+    pub attr: String,
+    pub kind: u8,
+    pub width: Option<usize>,
+}
+
+/// What `read_table` reads besides time.
+#[derive(Clone, Debug, Default)]
+pub struct TableRequest {
+    /// the constructs after time, in order
+    pub cons: Vec<ConSpec>,
+    /// the names of the extra columns (`Table.extra`)
+    pub extra: Vec<String>,
+    pub labels: Labels,
+}
+
+struct PyCon<'py> {
+    kind: u8,
+    width: usize,
+    /// None where the table has not loaded the construct
+    values: Option<Floats<'py>>,
+}
+
+/// A Python table read for a binding: it owns the borrows of the numpy arrays (and the copies of
+/// any that could not be borrowed) and the labels, and gives the `TabView` of them.
+pub struct PyTable<'py> {
     time: TimeColumns<'py>,
-    pos: Floats<'py>,
-    att: Floats<'py>,
-    vel: Floats<'py>,
-    rvel: Floats<'py>,
-    acc: Option<Floats<'py>>,
+    cons: Vec<PyCon<'py>>,
     extra: Vec<ExtraColumn<'py>>,
     labels: Vec<LabelGroup>,
 }
 
-impl PyState<'_> {
-    /// The view of the State as read.
-    pub fn view(&self) -> StateView<'_> {
-        StateView {
+impl PyTable<'_> {
+    /// The view of the table as read.
+    pub fn view(&self) -> TabView<'_> {
+        TabView {
             t: self.time.t(),
             dt: self.time.dt(),
-            pos: self.pos.rows::<3>(),
-            att: self.att.rows::<4>(),
-            vel: self.vel.rows::<3>(),
-            rvel: self.rvel.rows::<3>(),
-            acc: self.acc.as_ref().map(|a| a.rows::<3>()),
+            cons: self
+                .cons
+                .iter()
+                .map(|c| ConView { kind: c.kind, width: c.width, data: c.values.as_ref().map(Floats::flat) })
+                .collect(),
             extra: self
                 .extra
                 .iter()
                 .map(|e| ExtraView { name: &e.name, width: e.width, vector: e.vector, data: e.values.flat() })
                 .collect(),
             labels: &self.labels,
+        }
+    }
+}
+
+/// What `read_state` reads besides time and the constructs.
+#[derive(Clone, Debug, Default)]
+pub struct Request {
+    /// the acceleration (`State.acc`, computed from the velocity when the State has none)
+    pub acc: bool,
+    /// the names of the extra columns (`State.extra`)
+    pub extra: Vec<String>,
+    pub labels: Labels,
+}
+
+/// A Python State read for scoring: its table, as the typed `StateView` of `pos`, `att`, `vel`,
+/// `rvel` and the acceleration where asked.
+pub struct PyState<'py>(PyTable<'py>);
+
+impl PyState<'_> {
+    /// The view of the State as read.
+    pub fn view(&self) -> StateView<'_> {
+        let t = &self.0;
+        let con = |i: usize| t.cons[i].values.as_ref().map_or(&[][..], Floats::flat);
+        StateView {
+            t: t.time.t(),
+            dt: t.time.dt(),
+            pos: con(0).as_chunks::<3>().0,
+            att: con(1).as_chunks::<4>().0,
+            vel: con(2).as_chunks::<3>().0,
+            rvel: con(3).as_chunks::<3>().0,
+            acc: t.cons.get(4).map(|_| con(4).as_chunks::<3>().0),
+            extra: t.view().extra,
+            labels: &t.labels,
         }
     }
 }
@@ -157,19 +201,25 @@ fn matrix<'py>(obj: &Bound<'py, PyAny>) -> PyResult<PyReadonlyArray2<'py, f64>> 
     np.getattr("asarray")?.call1((obj, np.getattr("float64")?))?.extract()
 }
 
-/// A construct of the State: the (n, K) matrix of `state.<name>.data`.
-fn construct<'py, const K: usize>(state: &Bound<'py, PyAny>, name: &str, rows: Option<usize>) -> PyResult<Floats<'py>> {
-    let a = matrix(&state.getattr(name)?.getattr("data")?)?;
-    let shape = a.shape();
-    if shape[1] != K {
-        return Err(PyValueError::new_err(format!("{name}: expected {K} columns, got {}", shape[1])));
+/// A construct of a table: the (n, K) matrix of `table.<attr>.data`, or None where the attribute
+/// is None.
+fn construct<'py>(table: &Bound<'py, PyAny>, spec: &ConSpec, rows: usize) -> PyResult<PyCon<'py>> {
+    let name = &spec.attr;
+    let obj = table.getattr(name.as_str())?;
+    if obj.is_none() {
+        return Ok(PyCon { kind: spec.kind, width: spec.width.unwrap_or(0), values: None });
     }
-    if let Some(n) = rows {
-        if shape[0] != n {
-            return Err(PyValueError::new_err(format!("{name} has {} rows, time has {n}", shape[0])));
+    let a = matrix(&obj.getattr("data")?)?;
+    let shape = a.shape();
+    if let Some(k) = spec.width {
+        if shape[1] != k {
+            return Err(PyValueError::new_err(format!("{name}: expected {k} columns, got {}", shape[1])));
         }
     }
-    Ok(Floats::new(a))
+    if shape[0] != rows {
+        return Err(PyValueError::new_err(format!("{name} has {} rows, time has {rows}", shape[0])));
+    }
+    Ok(PyCon { kind: spec.kind, width: shape[1], values: Some(Floats::new(a)) })
 }
 
 fn time_columns<'py>(state: &Bound<'py, PyAny>) -> PyResult<TimeColumns<'py>> {
@@ -255,27 +305,30 @@ fn labels(state: &Bound<'_, PyAny>, wanted: &Labels) -> PyResult<Vec<LabelGroup>
     }
 }
 
-/// Read a Python flightdata State as the request says, without copying the arrays that are
-/// C-ordered float64. Errors are Python's own where the State lacks something (KeyError for a
+/// Read a Python flightdata table as the request says, without copying the arrays that are
+/// C-ordered float64. Errors are Python's own where the table lacks something (KeyError for a
 /// missing label or extra column, AttributeError) and ValueError where the arrays disagree.
-pub fn read_state<'py>(state: &Bound<'py, PyAny>, request: &Request) -> PyResult<PyState<'py>> {
-    let time = time_columns(state)?;
+pub fn read_table<'py>(table: &Bound<'py, PyAny>, request: &TableRequest) -> PyResult<PyTable<'py>> {
+    let time = time_columns(table)?;
     let n = time.t().len();
-    let acc = if request.acc { Some(construct::<3>(state, "acc", Some(n))?) } else { None };
+    let cons = request.cons.iter().map(|spec| construct(table, spec, n)).collect::<PyResult<Vec<_>>>()?;
     let extra = if request.extra.is_empty() {
         Vec::new()
     } else {
-        let columns = state.getattr("extra")?;
+        let columns = table.getattr("extra")?;
         request.extra.iter().map(|name| extra_column(&columns, name, n)).collect::<PyResult<Vec<_>>>()?
     };
-    Ok(PyState {
-        pos: construct::<3>(state, "pos", Some(n))?,
-        att: construct::<4>(state, "att", Some(n))?,
-        vel: construct::<3>(state, "vel", Some(n))?,
-        rvel: construct::<3>(state, "rvel", Some(n))?,
-        acc,
-        extra,
-        labels: labels(state, &request.labels)?,
-        time,
-    })
+    Ok(PyTable { cons, extra, labels: labels(table, &request.labels)?, time })
+}
+
+/// Read a Python flightdata State for scoring as the request says (see `read_table`): `pos`,
+/// `att`, `vel` and `rvel` as properties, so a construct the State has not loaded is computed.
+pub fn read_state<'py>(state: &Bound<'py, PyAny>, request: &Request) -> PyResult<PyState<'py>> {
+    let spec = |attr: &str, kind, width| ConSpec { attr: attr.to_string(), kind, width: Some(width) };
+    let mut cons = vec![spec("pos", LINEAR, 3), spec("att", SLERP, 4), spec("vel", LINEAR, 3), spec("rvel", LINEAR, 3)];
+    if request.acc {
+        cons.push(spec("acc", LINEAR, 3));
+    }
+    let table = read_table(state, &TableRequest { cons, extra: request.extra.clone(), labels: request.labels.clone() })?;
+    Ok(PyState(table))
 }

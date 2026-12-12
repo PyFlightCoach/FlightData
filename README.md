@@ -16,12 +16,16 @@ Further documentation will be provided here: https://pfcdocumentation.readthedoc
 
 ### Rust extension
 
-The Table's slicing, interpolation and splicing (`Table.__getitem__` on a time slice,
-`Table.interpolate` and `Table.splice`) run in Rust: `rust/` is a Cargo workspace, built by maturin
-as `flightdata._rs`. `rust/core` is the crate `flightdata-core`, plain Rust with no Python (it builds
+The Table's time slices (`Table.__getitem__` with a slice, `Table.slice_time`), interpolation
+(`Table.interpolate`, `Table[times]`), `Table.splice` and `Table.iloc` run in Rust, for every kind of
+table (`State`, `Environment`, `Flow`, ...): `rust/` is a Cargo workspace, built by maturin as
+`flightdata._rs`. `rust/core` is the crate `flightdata-core`, plain Rust with no Python (it builds
 for wasm32 and aarch64) that builds on geometry's `geometry-kernels`; `rust/py` is the binding module,
-conversions only, typed by `src/flightdata/_rs.pyi`. The Python Table keeps its numpy data and its
-API; the Python code runs for arguments the kernels do not take, such as integer data. Importing
+conversions only, typed by `src/flightdata/_rs.pyi`. The Python Table keeps its numpy data, its
+labels and its API; one call reads the table's arrays without copying them and returns the new
+table's arrays and the time range its labels are clipped to. A `State` backed by splines slices only
+its time in Rust, and `State.splice` of such States stays in Python. `test/numpy_reference.py` holds
+the numpy code the Rust replaced, which the tests compare it with bit for bit. Importing
 `flightdata` fails if `flightdata._rs` and `geometry._rs` were built from different geometry kernels
 (`flightdata.kernels`): rebuild both together.
 

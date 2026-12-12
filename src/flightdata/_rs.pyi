@@ -1,10 +1,10 @@
-"""Type stub of flightdata._rs, the Rust extension of flightdata (rust/py; the kernels are the
+"""Type stub of flightdata._rs, the Rust extension of flightdata (rust/py; the operations are the
 crate flightdata-core in rust/core). Written by hand: test/test_stubs.py checks it against the
 extension. Research code does not import this module; `flightdata.base.table.Table` wraps it.
 
-A kernel returns None, and its caller falls back to Python, when an array is not float64 or the
-kernel does not apply (see each function). Inputs may have any strides; outputs are new C-ordered
-float64 arrays.
+Each function reads a flightdata table (a `Table` or any subclass: a `State`, an `Environment`)
+without copying its float64 arrays, runs one operation of flightdata-core's table model and gives
+the new table's arrays as a `TableData`. Outputs are new C-ordered float64 arrays.
 """
 from typing import Any
 
@@ -13,101 +13,75 @@ import numpy.typing as npt
 
 type F64 = npt.NDArray[np.float64]
 type I64 = npt.NDArray[np.int64]
-type AnyArray = npt.NDArray[Any]
 
 KERNELS_VERSION: str
 
-# ---------------------------------------------------------------- Table
-
-def table_splice(
-    cons: list[list[AnyArray | None]],
-) -> tuple[list[F64 | None], I64, float, float] | None:
-    """Table.splice without the labels and extra columns: (constructs, kept rows, label start,
-    label stop). cons: for each construct, the arrays of the tables (None where a table has
-    none)."""
-def table_slice_time(
-    t: AnyArray, cons: list[AnyArray | None], kinds: list[int], start: float, stop: float
-) -> tuple[list[F64 | None], int, int, bool, bool, float, float, float, float] | None:
-    """Table.__getitem__ for a time slice where it uses _row_slice: (constructs, istart,
-    istop, head, tail, first, last, lo, hi). kinds: the interpolation of each construct
-    (0 linterp recalculating dt, 1 linterp, 2 slerp). None where Table would not use it."""
-def table_interpolate(
-    t: AnyArray, cons: list[AnyArray | None], kinds: list[int], x: AnyArray
-) -> list[F64 | None] | None:
-    """Table.interpolate(x) for every construct at once; None outside the table's time
-    range."""
-
-# ---------------------------------------------------------------- State
-#
-# The operations of flightdata-core's State model (rust/core/src/state.rs) on a flightdata `State`,
-# which these read without copying where its arrays are C-ordered float64 (`read_state`,
-# rust/core/src/py.rs). Each gives a `StateData`: the arrays and labels of the new State, for
-# `flightdata.State` to be built from. They follow Table's slicing semantics bit for bit
-# (test/test_state_core.py). Options after the State: `acc` reads the acceleration (a State computes
-# it from its velocity when it has none; the result never carries it); `columns` names the extra
-# columns to carry through the operation; `uids` which element labels to read (None: every label of
-# every group; a list: those elements of the `element` group, in that order, and no other group).
-
 class Unsupported(ValueError):
-    """The kernels do not take these inputs (no recorded row in a slice, NaN rows, times outside the
-    table); the Python code does, and a caller may fall back to it."""
+    """The kernels do not take these inputs (times outside the table, NaN in a construct, tables
+    whose constructs differ in width); `Table` raises the exception it always did."""
 
-class StateData:
-    """A State as flightdata-core computed it, for building a Python State from."""
+class TableLayout:
+    """How a Table class is read: the attribute that holds each construct after time (the raw one,
+    None until a lazy construct is computed, or the property that computes it) and how each is
+    interpolated: 1 linear (points, air, attack), 2 slerp (quaternions)."""
+
+    def __init__(self, attrs: list[str], kinds: list[int]) -> None: ...
+
+class TableData:
+    """A table as flightdata-core computed it, for building a Python table from."""
 
     def __len__(self) -> int: ...
     @property
     def time(self) -> F64:
         """(n, 2): t and dt."""
     @property
-    def pos(self) -> F64: ...
-    @property
-    def att(self) -> F64: ...
-    @property
-    def vel(self) -> F64: ...
-    @property
-    def rvel(self) -> F64: ...
-    @property
-    def acc(self) -> F64 | None: ...
+    def cons(self) -> list[F64 | None]:
+        """The constructs after time in the layout's order, (n, width) each; None where the table
+        had none or the operation dropped it (a spliced construct with a NaN row)."""
     @property
     def extra(self) -> dict[str, F64]:
         """The extra columns by name, 1-D where they were."""
     @property
+    def span(self) -> tuple[float, float] | None:
+        """The time range the labels are clipped to (`LabelGroups.slice`), None where the operation
+        keeps them as they are (interpolation)."""
+    @property
     def labels(self) -> list[tuple[str, list[tuple[str, float, float]]]]:
-        """The label groups in order: (group, [(label, start, stop), ...])."""
+        """The label groups clipped to the span, if they were read (`labels=True`): (group,
+        [(label, start, stop), ...]). Sublabels are not carried."""
 
-def state_slice_time(
-    fl: Any, start: float, stop: float, acc: bool = False, columns: list[str] = ..., uids: list[str] | None = None
-) -> StateData:
-    """fl[start:stop], a time slice: the recorded rows in it and the interpolated ends, the labels
-    clipped to it."""
-def state_slice_label(
-    fl: Any, group: str, index: int, acc: bool = False, columns: list[str] = ..., uids: list[str] | None = None
-) -> StateData:
-    """The time slice of the label `index` of `group` (`fl.<group>[name]`)."""
-def state_iloc_rows(
-    fl: Any, rows: list[int], acc: bool = False, columns: list[str] = ..., uids: list[str] | None = None
-) -> StateData:
-    """fl.iloc[rows] for a list of rows (negative from the end), the labels sliced to the first and
-    last."""
-def state_iloc_slice(
-    fl: Any, start: float | None, stop: float | None, acc: bool = False, columns: list[str] = ..., uids: list[str] | None = None
-) -> StateData:
-    """fl.iloc[start:stop]: whole positions select rows (the stop is kept), fractional ones a time
-    slice between interpolated rows."""
-def state_iloc_at(
-    fl: Any, positions: list[float], acc: bool = False, columns: list[str] = ..., uids: list[str] | None = None
-) -> StateData:
-    """fl.iloc[positions] for a list of positions, whole or fractional."""
-def state_interpolate(
-    fl: Any, times: list[float], acc: bool = False, columns: list[str] = ..., uids: list[str] | None = None
-) -> StateData:
-    """fl.interpolate(times): every construct at the times, the labels unchanged."""
-def state_at_times(
-    fl: Any, times: list[float], acc: bool = False, columns: list[str] = ..., uids: list[str] | None = None
-) -> StateData:
-    """fl[times] for an array of times: interpolated, the labels sliced to the first and last."""
-def state_splice(fls: list[Any], columns: list[str] = ..., uids: list[str] | None = None) -> StateData:
-    """State.splice(fls): the rows of the States sorted by time, the first State's row at a repeated
-    time, dt recalculated, the labels concatenated and clipped, the extra columns every State
-    has."""
+def table_slice_time(
+    table: Any, layout: TableLayout, start: float, stop: float, columns: list[str] = ..., labels: bool = False
+) -> TableData:
+    """table[start:stop], a time slice: the recorded rows in it and the interpolated ends; where it
+    holds no recorded row, the table interpolated at its ends (ValueError where it has no time at
+    all)."""
+def table_iloc_rows(
+    table: Any, layout: TableLayout, rows: I64, columns: list[str] = ..., labels: bool = False
+) -> TableData:
+    """table.iloc[rows] for a list of rows (negative from the end; IndexError out of bounds), the
+    labels clipped to the first and last."""
+def table_iloc_slice(
+    table: Any, layout: TableLayout, start: float | None, stop: float | None, columns: list[str] = ..., labels: bool = False
+) -> TableData:
+    """table.iloc[start:stop]: whole positions select rows (the stop is kept), fractional ones a
+    time slice between interpolated rows."""
+def table_iloc_at(
+    table: Any, layout: TableLayout, positions: F64, columns: list[str] = ..., labels: bool = False
+) -> TableData:
+    """table.iloc[positions] for positions, whole or fractional."""
+def table_interpolate(
+    table: Any, layout: TableLayout, times: F64, columns: list[str] = ..., labels: bool = False
+) -> TableData:
+    """table.interpolate(times): every construct at the times (Unsupported outside the table), the
+    labels unchanged (span None)."""
+def table_at_times(
+    table: Any, layout: TableLayout, times: F64, columns: list[str] = ..., labels: bool = False
+) -> TableData:
+    """table[times] for an array of times: interpolated, the labels clipped to the first and last."""
+def table_splice(
+    tables: list[Any], layout: TableLayout, columns: list[str] = ..., labels: bool = False
+) -> TableData:
+    """Table.splice(tables): the rows sorted by time, the first table's row at a repeated time, dt
+    recalculated; `columns` are the extra columns every table has; the labels clipped (span) to
+    the spliced rows."""

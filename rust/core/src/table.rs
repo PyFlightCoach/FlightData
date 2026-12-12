@@ -52,7 +52,54 @@ pub fn slerp_one<R: Rows>(iv: &[f64], qv: &R, t: f64) -> Q {
     slerp_rows(qrow_of(|c| qv.at(start, c)), qrow_of(|c| qv.at(stop, c)), (t - iv[start]) / (iv[stop] - iv[start]))
 }
 
-/// What Table.__getitem__ gives for a time slice where it uses _row_slice.
+/// The rows and times of `Table._slice_t`: the recorded rows `istart..=istop` that lie in
+/// [start, stop] (none where `istop < istart`), the interpolated start (`head`) and stop (`tail`)
+/// where they fall between samples inside the table, and the times of the slice (`ts`).
+pub struct Window {
+    pub istart: usize,
+    /// the last recorded row in the slice, -1 where there is none before it
+    pub istop: isize,
+    pub head: bool,
+    pub tail: bool,
+    pub ts: Vec<f64>,
+}
+
+impl Window {
+    /// Whether the slice has a recorded row.
+    pub fn has_rows(&self, n: usize) -> bool {
+        self.istop >= 0 && self.istart as isize <= self.istop && self.istart < n
+    }
+}
+
+/// The time the Time construct (linterp_recalculate_dt) gives at x.
+fn tinterp(tv: &[f64], x: f64) -> f64 {
+    interp1(x, tv, |k| tv[k])
+}
+
+/// Table._slice_t: the window of the time slice start:stop on the sorted times tv (not empty).
+pub fn slice_window(tv: &[f64], start: f64, stop: f64) -> Window {
+    let n = tv.len();
+    // np.searchsorted, which sorts a NaN after every time: a NaN start is after the last row and a
+    // NaN stop includes the last
+    let istart = tv.partition_point(|&x| x < start || start.is_nan());
+    let istop = tv.partition_point(|&x| x <= stop || stop.is_nan()) as isize - 1;
+    let (t0, tl) = (tv[0], tv[n - 1]);
+    let head = start >= t0 && start <= tl && tv[istart] != start;
+    let tail = stop >= t0 && stop <= tl && tv[istop as usize] != stop;
+    let mut ts = Vec::with_capacity((istop - istart as isize).max(0) as usize + 3);
+    if head {
+        ts.push(tinterp(tv, start));
+    }
+    if istop >= 0 && istart as isize <= istop {
+        ts.extend_from_slice(&tv[istart..=istop as usize]);
+    }
+    if tail {
+        ts.push(tinterp(tv, stop));
+    }
+    Window { istart, istop, head, tail, ts }
+}
+
+/// What Table.__getitem__ gives for a time slice.
 pub struct Sliced {
     pub cons: Vec<Option<Mat>>,
     pub istart: usize,
@@ -65,40 +112,47 @@ pub struct Sliced {
     pub hi: f64,
 }
 
-/// Table.__getitem__ for a time slice, where it uses _row_slice: the times of _slice_t,
-/// then every construct with its recorded rows copied and the end rows interpolated.
-/// kinds[c]: 0 time (linterp_recalculate_dt), 1 linear (linterp), 2 slerp. None where Table
-/// would not use _row_slice (no recorded row in the slice, or it starts before t = 0) or a
-/// construct does not fit its kind.
-pub fn slice_time<R: Rows>(tv: &[f64], cons: &[Option<R>], kinds: &[u8], start: f64, stop: f64) -> Option<Sliced> {
+/// Table.__getitem__ for a time slice: the times of _slice_t, then every construct with its
+/// recorded rows copied and the end rows interpolated (`_row_slice`).
+/// kinds[c]: 0 time (linterp_recalculate_dt), 1 linear (linterp), 2 slerp.
+///
+/// Where the slice has no recorded row Table interpolates every construct at the interpolated
+/// start and stop (`gap`), and the strict form (which ScoringCore uses) is None. None also where
+/// the slice has no time at all, a construct does not fit its kind, or (strict) the slice starts
+/// before t = 0, which Table did not slice by rows.
+pub fn slice_time<R: Rows>(
+    tv: &[f64],
+    cons: &[Option<R>],
+    kinds: &[u8],
+    start: f64,
+    stop: f64,
+    gap: bool,
+) -> Option<Sliced> {
     let n = tv.len();
     if n == 0 || kinds.len() != cons.len() {
         return None;
     }
-    let istart = tv.partition_point(|&x| x < start);
-    let istop = tv.partition_point(|&x| x <= stop) as isize - 1;
-    if istop < 0 || istart as isize > istop || istart >= n {
-        return None;
-    }
-    let istop = istop as usize;
-    let (t0, tl) = (tv[0], tv[n - 1]);
-    let head = start >= t0 && start <= tl && tv[istart] != start;
-    let tail = stop >= t0 && stop <= tl && tv[istop] != stop;
-    let tinterp = |x: f64| interp1(x, tv, |k| tv[k]);
-    // the times of the slice, as _slice_t builds them
-    let mut ts = Vec::with_capacity(istop - istart + 3);
-    if head {
-        ts.push(tinterp(start));
-    }
-    ts.extend_from_slice(&tv[istart..=istop]);
-    if tail {
-        ts.push(tinterp(stop));
-    }
-    if ts[0] < 0.0 {
+    let window = slice_window(tv, start, stop);
+    let rows = window.has_rows(n);
+    let Window { istart, istop, head, tail, ts } = window;
+    if ts.is_empty() {
         return None;
     }
     let (lo, hi) = ts.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &x| (a.min(x), b.max(x)));
     let m = ts.len();
+    if !rows {
+        if !gap {
+            return None;
+        }
+        // no recorded row: every construct at the interpolated ends, as Table.interpolate
+        let out = interpolate(tv, cons, kinds, &ts)?;
+        return Some(Sliced { cons: out, istart: 0, istop: 0, head, tail, first: ts[0], last: ts[m - 1], lo, hi });
+    }
+    if !gap && ts[0] < 0.0 {
+        return None;
+    }
+    let istop = istop as usize;
+    let tinterp = |x: f64| tinterp(tv, x);
 
     let mut out = Vec::with_capacity(cons.len());
     for (c, con) in cons.iter().enumerate() {

@@ -336,7 +336,7 @@ def test_time_slice_ends_match_row_by_row_interpolation():
     start, stop = (st.t[3] + st.t[4]) / 2, (st.t[30] + st.t[31]) / 2
     sliced = st[start:stop]
     for con in ("pos", "att"):
-        f = st._get_interpolator(con)
+        f = getattr(st, con).interpolate(st.t, {"pos": "linterp", "att": "slerp"}[con])
         expected = np.concatenate([
             f(np.array([start])).data,
             getattr(st, con).data[4:31].copy(),

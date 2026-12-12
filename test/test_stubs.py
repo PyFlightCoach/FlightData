@@ -49,10 +49,10 @@ def test_function_parameters(name):
     assert stub_params(FUNCTIONS[name]) == runtime_params(getattr(_rs, name)), name
 
 
-def test_state_data_properties():
-    """The properties of StateData in the stub are the getters of the class."""
-    stub = {n.name for n in CLASSES["StateData"].body if isinstance(n, ast.FunctionDef) and not n.name.startswith("__")}
-    runtime = {n for n in dir(_rs.StateData) if not n.startswith("__")}
+def test_table_data_properties():
+    """The properties of TableData in the stub are the getters of the class."""
+    stub = {n.name for n in CLASSES["TableData"].body if isinstance(n, ast.FunctionDef) and not n.name.startswith("__")}
+    runtime = {n for n in dir(_rs.TableData) if not n.startswith("__")}
     assert stub == runtime
 
 
