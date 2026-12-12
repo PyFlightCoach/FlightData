@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import cache, cached_property, partial
 from inspect import signature
@@ -12,9 +12,11 @@ from typing import Annotated, ClassVar, Literal, Self
 
 import geometry as g
 import numpy as np
-from geometry import _rs as _geometry_rs
 import numpy.typing as npt
 import pandas as pd
+from geometry.base import ExtrapolationError
+
+from flightdata import _rs
 
 from .label import Label
 from .labelgroup import LabelGroup
@@ -29,22 +31,53 @@ default_interpolators = {
     "Attack": "linterp",
 }
 
-# how geometry's Rust table_slice_time interpolates each default interpolator
-_rs_interp_kinds = {"linterp_recaclulate_dt": 0, "linterp": 1, "slerp": 2}
+# how flightdata._rs interpolates each default interpolator (flightdata-core tab::LINEAR and
+# SLERP; time is always the first construct and is interpolated with its dt recalculated)
+_rs_interp_kinds = {"linterp": 1, "slerp": 2}
 
 
 class TableError(Exception):
     """Base exception for table-related errors."""
 
 
-def _interp_column(
-    ts: npt.NDArray, values: npt.NDArray, t: float | npt.NDArray
-) -> npt.NDArray:
-    """Linear interpolation of an extra column (rows of values at times ts) at t."""
-    t = np.atleast_1d(np.asarray(t, dtype=float))
-    if values.ndim == 1:
-        return np.interp(t, ts, values)
-    return np.column_stack([np.interp(t, ts, values[:, i]) for i in range(values.shape[1])])
+@cache
+def _layout(cls: type) -> _rs.TableLayout:
+    """How flightdata._rs reads a Table class: the attribute holding each construct after time
+    (the raw one, None until a lazy construct is computed) and how it is interpolated."""
+    cons = cls._constructs[1:]
+    return _rs.TableLayout(
+        [con.raw_name for con in cons],
+        [_rs_interp_kinds[default_interpolators[con.type.__name__]] for con in cons],
+    )
+
+
+@cache
+def _construct_types(cls: type) -> tuple[type, ...]:
+    """The geometry type of each construct after time."""
+    return tuple(con.type for con in cls._constructs[1:])
+
+
+@cache
+def _carried_fields(cls: type) -> tuple[str, ...]:
+    """The __init__ arguments after the constructs and labels, other than extra, which a table
+    made from another one of its class carries over (a State's splines)."""
+    return tuple(k for k in _init_misc_fields(cls) if k != "extra")
+
+
+# time only: the layout of a table read for its time (and extra columns), as a State backed by
+# splines is, whose other constructs are evaluated from the splines
+_TIME_ONLY = _rs.TableLayout([], [])
+
+
+def _core(call: Callable, *args):
+    """A flightdata._rs operation, its Unsupported refusal as the exception Table raised:
+    ExtrapolationError for times outside the table, TableError for the rest."""
+    try:
+        return call(*args)
+    except _rs.Unsupported as e:
+        if "interpolation" in str(e):
+            raise ExtrapolationError("Cannot extrapolate beyond parent range") from e
+        raise TableError(str(e)) from e
 
 
 def _common_extra(tables: list[Table]) -> list[str]:
@@ -149,9 +182,6 @@ class Table:
         """The extra argument for a new instance, omitted when there is nothing to carry
         (so classes that do not accept extra columns are built as before)."""
         return {"extra": extra} if extra else {}
-
-    def _interp_extra(self, t: float | npt.NDArray) -> dict[str, npt.NDArray]:
-        return {k: _interp_column(self.t, v, t) for k, v in self.extra.items()}
 
     def with_extra(self, **columns: npt.ArrayLike) -> Self:
         """A copy with these extra columns added or replaced (one row per sample)."""
@@ -359,30 +389,48 @@ class Table:
     def duration(self):
         return self.time.duration
 
-    def _get_interpolator(self, con: str):
-        """caching for the interpoaltors"""
-        key = f"_interp_{con}"
-        if key not in self.__dict__:
-            geom: g.Base = getattr(self, con)
-            self.__dict__[key] = geom.interpolate(
-                self.t, default_interpolators[geom.__class__.__name__]
-            )
-        return self.__dict__[key]
+    # ------------------------------------------------------------------------------------
+    # Time slices, interpolation, splice and iloc are flightdata-core's (flightdata._rs, see
+    # docs/plans/rust-engine.md, stage 1c): one call reads the table, computes the rows of every
+    # construct and extra column, and the time range the labels are clipped to. The Table keeps
+    # its own labels (with their sublabels) as Python objects and clips them to that range with
+    # LabelGroups.slice, which is flightdata-core's too (labels.rs).
+    # ------------------------------------------------------------------------------------
+
+    def _rs_layout(self) -> _rs.TableLayout:
+        """How the core reads this table: its constructs after time. A table whose constructs are
+        evaluated from something else (a State backed by splines) overrides this with
+        _TIME_ONLY."""
+        return _layout(type(self))
+
+    def _rs_result(self, data: _rs.TableData, labels: LabelGroups) -> Self:
+        """A table like this one from the core's arrays: the constructs it computed, the extra
+        columns, the labels given. Constructs the layout did not read are None, as are lazy ones
+        this table had not computed. Other __init__ arguments (a State's splines) are carried."""
+        cls = type(self)
+        types = _construct_types(cls)
+        cons = [None if array is None else T._new(array) for T, array in zip(types, data.cons)]
+        cons += [None] * (len(types) - len(cons))
+        return cls(
+            g.Time._new(data.time),
+            *cons,
+            labels=labels,
+            **{k: getattr(self, k) for k in _carried_fields(cls)},
+            **self._extra_kwargs(data.extra),
+        )
+
+    def _rs_labels(self, data: _rs.TableData) -> LabelGroups:
+        """This table's labels clipped to the time range of the core's result (a copy where the
+        operation does not clip them)."""
+        return self.labels.copy() if data.span is None else self.labels.slice(*data.span)
+
+    def _rs_call(self, call: Callable, *args) -> Self:
+        data = _core(call, self, self._rs_layout(), *args, list(self.extra))
+        return self._rs_result(data, self._rs_labels(data))
 
     def interpolate(self, t: float | npt.NDArray) -> Self:
-        interpolated = self._interpolate_rs(t)
-        if interpolated is not None:
-            return interpolated
-        return self.__class__(
-            *[
-                self._get_interpolator(con.name)(t)
-                if getattr(self, con.raw_name) is not None
-                else None
-                for con in self._constructs
-            ],
-            labels=self.labels.copy(),
-            **self._extra_kwargs(self._interp_extra(t)),
-        )
+        """The table at times t (inside its time range, else ExtrapolationError)."""
+        return self._rs_call(_rs.table_interpolate, np.atleast_1d(np.asarray(t, dtype=np.float64)))
 
     def resample(self, dt: float = 1 / 25, sli: slice | None = None):
         if sli is None or sli.start is None:
@@ -404,211 +452,35 @@ class Table:
     def _dt_np(self):
         return self.data["dt"].to_numpy()
 
-    def _row_slice_supported(self) -> bool:
-        """Whether interpolate() is this class's construct-wise interpolation, so
-        _row_slice can stand in for it."""
-        return type(self).interpolate is Table.interpolate
+    @cached_property
+    def _t_np(self):
+        return self.data.index.to_numpy()
 
-    def _row_slice(
-        self,
-        t: npt.NDArray,
-        istart: int,
-        istop: int,
-        head: bool,
-        tail: bool,
-        labels: LabelGroups | None = None,
-    ) -> Self:
-        """self.interpolate(t) for t = [start?] + self.t[istart:istop+1] + [stop?].
+    @cached_property
+    def _dt_np(self):
+        return self.data["dt"].to_numpy()
 
-        Interpolating at a recorded sample returns that sample unchanged, so the
-        recorded rows are copied and only the inserted end rows are interpolated.
-        Time is still interpolated, as it recalculates dt for the new rows.
-        The result has the given labels, or a copy of these labels if None.
-        """
-        constructs = []
-        for con in self._constructs:
-            raw = getattr(self, con.raw_name)
-            if raw is None:
-                constructs.append(None)
-            elif con.name == "time":
-                constructs.append(self._get_interpolator("time")(t))
-            elif head and tail:
-                # both end rows in one call: linterp and slerp give each row
-                # bitwise what a call for that row alone gives. Keep the C-ordered
-                # copy of the recorded rows: np.concatenate follows the layout of its
-                # inputs, and a Fortran-ordered result sums rows in another order.
-                ends = self._get_interpolator(con.name)(t[[0, -1]])
-                body = con.type(raw.data[istart : istop + 1].copy())
-                constructs.append(con.type.concatenate([ends[:1], body, ends[1:]]))
-            else:
-                parts = []
-                if head:
-                    parts.append(self._get_interpolator(con.name)(t[:1]))
-                parts.append(con.type(raw.data[istart : istop + 1].copy()))
-                if tail:
-                    parts.append(self._get_interpolator(con.name)(t[-1:]))
-                constructs.append(
-                    parts[0] if len(parts) == 1 else con.type.concatenate(parts)
-                )
-        extra = {}
-        for name, values in self.extra.items():
-            parts = []
-            if head:
-                parts.append(_interp_column(self.t, values, t[:1]))
-            parts.append(values[istart : istop + 1].copy())
-            if tail:
-                parts.append(_interp_column(self.t, values, t[-1:]))
-            extra[name] = np.concatenate(parts)
-        return self.__class__(
-            *constructs,
-            labels=self.labels.copy() if labels is None else labels,
-            **self._extra_kwargs(extra),
-        )
-
-    def _slice_t(self, sli: slice) -> tuple[npt.NDArray, int, int, bool, bool]:
-        """The times of self[sli] for a time slice: the recorded times in it, with the
-        start and stop added where they fall between samples. Also the first and last
-        recorded rows and whether start (head) and stop (tail) were added."""
-        start = sli.start if sli.start is not None else self.t[0]
-        istart = np.searchsorted(self.t, start, "left")
-        stop = sli.stop if sli.stop is not None else self.t[-1]
-        istop = np.searchsorted(self.t, stop, "right") - 1
-
-        times = []
-
-        head = start >= self.t[0] and start <= self.t[-1] and self.t[istart] != start
-        if head:
-            times.append(self._get_interpolator("time")(start))
-
-        times.append(self.time[istart : istop + 1])
-
-        tail = stop >= self.t[0] and stop <= self.t[-1] and self.t[istop] != stop
-        if tail:
-            times.append(self._get_interpolator("time")(stop))
-        return g.Time.concatenate(times).t, istart, istop, head, tail
-
-    def _rs_constructs(self) -> tuple[list, list[int]] | None:
-        """The construct data and interpolation kinds for geometry's Rust table kernels,
-        or None if a construct has no kernel interpolation."""
-        cons, kinds = [], []
-        for con in self._constructs:
-            raw = getattr(self, con.raw_name)
-            if raw is None:
-                cons.append(None)
-                kinds.append(1)
-                continue
-            kind = _rs_interp_kinds.get(default_interpolators.get(type(raw).__name__))
-            if kind is None:
-                return None
-            cons.append(raw.data)
-            kinds.append(kind)
-        return cons, kinds
-
-    def _interpolate_rs(self, t: float | npt.NDArray) -> Self | None:
-        """Table.interpolate (construct by construct) through geometry's Rust
-        table_interpolate. None where the kernel does not take the times or the data
-        (outside the time range, NaN, not float64), so the caller's own code runs and
-        raises as before."""
-        x = np.atleast_1d(np.asarray(t, dtype=np.float64))
-        if x.ndim != 1:
-            return None
-        rc = self._rs_constructs()
-        if rc is None:
-            return None
-        arrays = _geometry_rs.table_interpolate(self.t, rc[0], rc[1], x)
-        if arrays is None:
-            return None
-        return self.__class__(
-            *[
-                None if data is None else con.type._new(data)
-                for con, data in zip(self._constructs, arrays)
-            ],
-            labels=self.labels.copy(),
-            **self._extra_kwargs(self._interp_extra(t)),
-        )
-
-    def _slice_rs(self, sli: slice) -> Self | None:
-        """self[sli] for a time slice through geometry's Rust table_slice_time, which builds
-        every construct of _row_slice in one call. None where _row_slice does not apply
-        or the kernel does not take the data; __getitem__ then goes on as before."""
-        if not self._row_slice_supported():
-            return None
-        rc = self._rs_constructs()
-        if rc is None:
-            return None
-        cons, kinds = rc
-        t = self.t
-        r = _geometry_rs.table_slice_time(
-            t,
-            cons,
-            kinds,
-            float(t[0] if sli.start is None else sli.start),
-            float(t[-1] if sli.stop is None else sli.stop),
-        )
-        if r is None:
-            return None
-        arrays, istart, istop, head, tail, first, last, lo, hi = r
-        extra = {}
-        for name, values in self.extra.items():
-            parts = []
-            if head:
-                parts.append(_interp_column(t, values, first))
-            parts.append(values[istart : istop + 1].copy())
-            if tail:
-                parts.append(_interp_column(t, values, last))
-            extra[name] = np.concatenate(parts)
-        return self.__class__(
-            *[
-                None if data is None else con.type._new(data)
-                for con, data in zip(self._constructs, arrays)
-            ],
-            labels=LabelGroups(self.labels.slice(lo, hi).lgs),
-            **self._extra_kwargs(extra),
-        )
-
-    def _row_slice_applies(self, t: npt.NDArray, istart: int, istop: int) -> bool:
-        """Whether self[sli] is built by _row_slice (from _slice_t's results)."""
+    def _time_slice_bounds(self, sli: slice) -> tuple[float, float]:
         return (
-            0 <= istart <= istop < len(self)
-            and self._row_slice_supported()
-            and t[0] >= 0
+            float(self.t[0] if sli.start is None else sli.start),
+            float(self.t[-1] if sli.stop is None else sli.stop),
         )
 
     def slice_time(self, sli: slice) -> g.Time:
         """self[sli].time for a time slice, without building the other constructs."""
-        t, istart, istop, _, _ = self._slice_t(sli)
-        if self._row_slice_applies(t, istart, istop):
-            return self._get_interpolator("time")(t)  # as _row_slice builds it
-        return self[sli].time
+        data = _core(_rs.table_slice_time, self, _TIME_ONLY, *self._time_slice_bounds(sli), [])
+        return g.Time._new(data.time)
 
     def __getitem__(self, sli: Number | slice | npt.ArrayLike) -> Self:
-
         if isinstance(sli, Number) and (sli == 0 or sli == -1):
             return self.iloc[sli]
 
         if isinstance(sli, slice):
-            sliced = self._slice_rs(sli)
-            if sliced is not None:
-                return sliced
-            sli, istart, istop, head, tail = self._slice_t(sli)
-
-            if self._row_slice_applies(sli, istart, istop):
-                # the sliced labels as .label(sliced) would set them, without
-                # building the table twice
-                return self._row_slice(
-                    sli, istart, istop, head, tail,
-                    labels=LabelGroups(self.labels.slice(np.min(sli), np.max(sli)).lgs),
-                )
+            return self._rs_call(_rs.table_slice_time, *self._time_slice_bounds(sli))
 
         if isinstance(sli, Number | np.ndarray | list):
-            sli = np.array(sli)
-            sli = np.where(sli < 0, len(self) + sli, sli)
-
-            _label_start = np.min(sli)
-            _label_stop = np.max(sli)
-            return self.interpolate(sli).label(
-                self.labels.slice(_label_start, _label_stop)
-            )
+            sli = np.atleast_1d(np.array(sli, dtype=np.float64))
+            return self._rs_call(_rs.table_at_times, np.where(sli < 0, len(self) + sli, sli))
 
         raise TypeError(f"Expected Number, slice or array, got {type(sli).__name__}")
 
@@ -760,86 +632,25 @@ class Table:
         the time of the first table is preserved and the time of the last table is preserved
         if indeces are repeated the first table with that index is used, the others are ignored
         """
-        spliced = Cls._splice_rs(sts)
-        if spliced is not None:
-            return spliced
-        return Cls._splice_py(sts)
-
-    @classmethod
-    def _splice_rs(Cls, sts: list[Table]) -> Self | None:
-        """Table.splice through geometry's Rust kernel (table_splice), which sorts, drops
-        repeated times and recalculates dt for all constructs in one call. None if the
-        kernel does not take the data (not float64)."""
-        cons = []
-        for con in Cls._constructs:
-            col = []
-            for st in sts:
-                raw = getattr(st, con.raw_name)
-                if raw is None and not con.lazy:
-                    raw = getattr(st, con.name)
-                col.append(None if raw is None else raw.data)
-            cons.append(col)
-        r = _geometry_rs.table_splice(cons)
-        if r is None:
-            return None
-        arrays, keep, label_start, label_stop = r
+        data = _core(
+            _rs.table_splice, list(sts), _layout(Cls), _common_extra(sts)
+        )
         _cons: list[g.GBase | None] = []
-        for con, data in zip(Cls._constructs, arrays):
-            if data is None:
+        for con, array in zip(Cls._constructs[1:], data.cons):
+            if array is None:
                 if not con.lazy:
                     raise TableError(
                         f"Construct {con.name} is not lazy but has NaN values in the data"
                     )
                 _cons.append(None)
             else:
-                _cons.append(con.type._new(data))
-        labels = LabelGroups.concat(*[st.labels for st in sts]).slice(
-            label_start, label_stop
-        )
-        extra = {
-            k: np.concatenate([st.extra[k] for st in sts])[keep]
-            for k in _common_extra(sts)
-        }
-        return Cls(*_cons, labels=labels, **({"extra": extra} if extra else {}))
-
-    @classmethod
-    def _splice_py(Cls, sts: list[Table]) -> Self:
-        """Table.splice in numpy, for data the Rust kernel does not take."""
-        data = np.vstack([st.to_numpy(False) for st in sts])
-        order = data[:, 0].argsort()
-        data = data[order, :]
-
-        # The rows remove_duplicate_ts would keep: the first at each time. Selecting
-        # them before building the table gives the same table as from_numpy(data)
-        # .remove_duplicate_ts() without building the intermediate one.
-        _, rows = np.unique(data[:, 0], return_index=True)
-        start, stop = np.min(rows), np.max(rows) + 1
-        labels = LabelGroups.concat(*[st.labels for st in sts]).slice(
-            data[start, 0], data[stop - 1, 0] + data[stop - 1, 1]
-        )
-        extra = {
-            k: np.concatenate([st.extra[k] for st in sts])[order][rows]
-            for k in _common_extra(sts)
-        }
-
-        _col = 0
-        _cons: list[g.GBase | None] = []
-        for con in Cls._constructs:
-            _data = data[:, _col : _col + len(con.cols)]
-            # lazy constructs are dropped, or the splice refused, by NaNs in any row
-            if np.any(np.isnan(_data)):
-                if not con.lazy:
-                    raise TableError(
-                        f"Construct {con.name} is not lazy but has NaN values in the data"
-                    )
-                _cons.append(None)
-            else:
-                _cons.append(con.type(_data[rows, :]))
-            _col += len(con.cols)
-
+                _cons.append(con.type._new(array))
         return Cls(
-            *_cons, labels=labels, **({"extra": extra} if extra else {})
-        ).recalculate_dt()
+            g.Time._new(data.time),
+            *_cons,
+            labels=_rs.labels_concat([st.labels for st in sts], data.span),  # concat, then slice
+            **({"extra": data.extra} if data.extra else {}),
+        )
 
     def label(
         self,
@@ -989,67 +800,23 @@ class Table:
 
 @dataclass
 class _ILocer:
+    """Table.iloc: rows by position. Whole positions (a number, a list, an integer slice) select
+    rows, the labels clipped to them; fractional positions are the times at those positions."""
+
     table: Table
 
-    def int_items(self, sli: slice | list[int] | npt.NDArray) -> dict[str, g.GBase]:
-        """Return a dictionary of the constructs sliced by the given slice or list of indices"""
-        if isinstance(sli, slice):
-            sli = slice(sli.start, sli.stop + 1 if sli.stop else None)
-            start = sli.start if sli.start is not None else 0
-            stop = sli.stop if sli.stop is not None else len(self.table)
-
-        elif isinstance(sli, (list, np.ndarray)):
-            sli = np.array(sli).astype(int)
-            start = np.min(sli)
-            stop = np.max(sli) + 1
-        else:
-            sli = int(sli)
-            start = sli
-            stop = sli + 1
-
-        return self.table.replace(
-            **{
-                con.name: getattr(self.table, con.raw_name)[sli]
-                if getattr(self.table, con.raw_name) is not None
-                else None
-                for con in self.table._constructs
-            },
-            labels=self.table.labels.slice(
-                self.table.t[start],
-                self.table.t[stop - 1] + self.table.dt[stop - 1],
-            ),
-            **self.table._extra_kwargs(
-                {
-                    k: v[sli : sli + 1] if isinstance(sli, int) else v[sli]
-                    for k, v in self.table.extra.items()
-                }
-            ),
-        )
-
     def __getitem__(self, sli: Number | slice | npt.ArrayLike) -> Table:
-
+        tab = self.table
         if isinstance(sli, Number | np.ndarray | list):
-            if np.all(np.array(sli).astype(int) == np.array(sli)):
-                return self.int_items(sli)
-            else:
-                return self.table[self.table.time.get_value(np.array(sli))]
+            return tab._rs_call(
+                _rs.table_iloc_at, np.atleast_1d(np.asarray(sli, dtype=np.float64))
+            )
         elif isinstance(sli, slice):
             assert sli.step is None, "Slicing with step is not supported"
-            if (sli.start is None or int(sli.start) == sli.start) and (
-                sli.stop is None or int(sli.stop) == sli.stop
-            ):
-                return self.int_items(sli)
-            else:
-                return self.table[
-                    slice(
-                        self.table.time.get_value(sli.start)
-                        if sli.start is not None
-                        else None,
-                        self.table.time.get_value(sli.stop)
-                        if sli.stop is not None
-                        else None,
-                        None,
-                    )
-                ]
+            return tab._rs_call(
+                _rs.table_iloc_slice,
+                None if sli.start is None else float(sli.start),
+                None if sli.stop is None else float(sli.stop),
+            )
 
-        return self.table[sli]
+        return tab[sli]

@@ -1,0 +1,22 @@
+[package]
+name = "flightdata-core"
+version = "0.1.0"
+edition = "2021"
+license = "LGPL-3.0-only"
+description = "The Table kernels of FlightData (time slices, interpolation, splicing) in plain Rust: no Python and no OS, so they build for wasm32 and aarch64."
+repository = "https://github.com/PyFlightCoach/FlightData"
+build = "build.rs"
+
+[lib]
+name = "flightdata_core"
+
+[features]
+# reading a Python State into a StateView (src/py.rs); off by default so that the portability
+# check builds the crate without PyO3 and numpy
+py = ["dep:pyo3", "dep:numpy"]
+
+[dependencies]
+# geometry's row kernels (quaternion slerp, np.interp), so the rows are geometry's own bits
+geometry-kernels = { path = "../../../geometry/rust/kernels", version = "0.1.0" }
+pyo3 = { version = "0.30.1", features = ["abi3-py312"], optional = true }
+numpy = { version = "0.30.0", optional = true }

@@ -1,0 +1,10 @@
+# FlightData's Rust: the portable core (no Python) and its Python binding module
+# (FCScoreFuture docs/plans/rust-engine.md, rules 1, 2 and 11).
+[workspace]
+members = ["core", "py"]
+resolver = "2"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1

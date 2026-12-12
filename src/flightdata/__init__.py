@@ -1,3 +1,7 @@
+from .kernels import check_kernels_version
+
+check_kernels_version()
+
 from .base import *
 from .origin import Origin
 from .flight import *
