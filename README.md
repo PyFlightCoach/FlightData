@@ -14,6 +14,22 @@ The State object is a table representing the position and orientation of the air
 Further documentation will be provided here: https://pfcdocumentation.readthedocs.io/pyflightcoach/flightdata.html
 
 
+### Rust extension
+
+The Table's slicing, interpolation and splicing (`Table.__getitem__` on a time slice,
+`Table.interpolate` and `Table.splice`) run in Rust: `rust/` is a Cargo workspace, built by maturin
+as `flightdata._rs`. `rust/core` is the crate `flightdata-core`, plain Rust with no Python (it builds
+for wasm32 and aarch64) that builds on geometry's `geometry-kernels`; `rust/py` is the binding module,
+conversions only, typed by `src/flightdata/_rs.pyi`. The Python Table keeps its numpy data and its
+API; the Python code runs for arguments the kernels do not take, such as integer data. Importing
+`flightdata` fails if `flightdata._rs` and `geometry._rs` were built from different geometry kernels
+(`flightdata.kernels`): rebuild both together.
+
+Installing from source, including `uv sync` in the workspace, needs a Rust toolchain (`rustup`,
+Rust 1.85 or later), and the workspace's `pfc-geometry` checkout beside this package
+(`../geometry`, the path dependency of `flightdata-core`). `uv sync` rebuilds the extension when a
+file under `rust/` or in the geometry kernels changes.
+
 ### Installation
 
 ```bash

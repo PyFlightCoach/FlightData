@@ -12,9 +12,10 @@ from typing import Annotated, ClassVar, Literal, Self
 
 import geometry as g
 import numpy as np
-from geometry import _rs as _geometry_rs
 import numpy.typing as npt
 import pandas as pd
+
+from flightdata import _rs
 
 from .label import Label
 from .labelgroup import LabelGroup
@@ -29,7 +30,7 @@ default_interpolators = {
     "Attack": "linterp",
 }
 
-# how geometry's Rust table_slice_time interpolates each default interpolator
+# how flightdata's Rust table_slice_time interpolates each default interpolator
 _rs_interp_kinds = {"linterp_recaclulate_dt": 0, "linterp": 1, "slerp": 2}
 
 
@@ -488,7 +489,7 @@ class Table:
         return g.Time.concatenate(times).t, istart, istop, head, tail
 
     def _rs_constructs(self) -> tuple[list, list[int]] | None:
-        """The construct data and interpolation kinds for geometry's Rust table kernels,
+        """The construct data and interpolation kinds for flightdata's Rust table kernels,
         or None if a construct has no kernel interpolation."""
         cons, kinds = [], []
         for con in self._constructs:
@@ -505,7 +506,7 @@ class Table:
         return cons, kinds
 
     def _interpolate_rs(self, t: float | npt.NDArray) -> Self | None:
-        """Table.interpolate (construct by construct) through geometry's Rust
+        """Table.interpolate (construct by construct) through flightdata's Rust
         table_interpolate. None where the kernel does not take the times or the data
         (outside the time range, NaN, not float64), so the caller's own code runs and
         raises as before."""
@@ -515,7 +516,7 @@ class Table:
         rc = self._rs_constructs()
         if rc is None:
             return None
-        arrays = _geometry_rs.table_interpolate(self.t, rc[0], rc[1], x)
+        arrays = _rs.table_interpolate(self.t, rc[0], rc[1], x)
         if arrays is None:
             return None
         return self.__class__(
@@ -528,7 +529,7 @@ class Table:
         )
 
     def _slice_rs(self, sli: slice) -> Self | None:
-        """self[sli] for a time slice through geometry's Rust table_slice_time, which builds
+        """self[sli] for a time slice through flightdata's Rust table_slice_time, which builds
         every construct of _row_slice in one call. None where _row_slice does not apply
         or the kernel does not take the data; __getitem__ then goes on as before."""
         if not self._row_slice_supported():
@@ -538,7 +539,7 @@ class Table:
             return None
         cons, kinds = rc
         t = self.t
-        r = _geometry_rs.table_slice_time(
+        r = _rs.table_slice_time(
             t,
             cons,
             kinds,
@@ -767,7 +768,7 @@ class Table:
 
     @classmethod
     def _splice_rs(Cls, sts: list[Table]) -> Self | None:
-        """Table.splice through geometry's Rust kernel (table_splice), which sorts, drops
+        """Table.splice through flightdata's Rust kernel (table_splice), which sorts, drops
         repeated times and recalculates dt for all constructs in one call. None if the
         kernel does not take the data (not float64)."""
         cons = []
@@ -779,7 +780,7 @@ class Table:
                     raw = getattr(st, con.name)
                 col.append(None if raw is None else raw.data)
             cons.append(col)
-        r = _geometry_rs.table_splice(cons)
+        r = _rs.table_splice(cons)
         if r is None:
             return None
         arrays, keep, label_start, label_stop = r
