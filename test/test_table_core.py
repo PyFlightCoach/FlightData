@@ -524,8 +524,8 @@ def test_labels_with_sublabels_are_sliced_as_python_slices_them():
 
 def test_the_cores_own_labels_are_python_labels_without_sublabels():
     """With labels=True the core clips the labels itself (scoring does). They are the Table's
-    labels clipped to the same range, names, starts and stops bit for bit, but sublabels are not
-    modelled in the core: the difference stage 1c part 2 (the label groups) has to close."""
+    labels clipped to the same range, names, starts and stops bit for bit; scoring reads the labels
+    without their sublabels (the Table's own, with them, are tested in test_label_core.py)."""
     from flightdata.base.table.table import _layout
 
     st = make_state()
@@ -554,7 +554,8 @@ def test_the_cores_own_labels_are_python_labels_without_sublabels():
 
 
 def test_labels_with_names_that_are_not_strings_are_not_read_by_the_core():
-    """A difference for part 2: the core reads label names as strings."""
+    """Scoring's reader takes label names as strings; the Table's label operations take any key
+    (test_label_core.py)."""
     from flightdata.base.table.table import _layout
 
     st = make_state()

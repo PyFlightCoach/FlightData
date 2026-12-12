@@ -15,8 +15,8 @@
 //!
 //! `StateView` (state.rs) is the typed table of scoring: its operations are these, on its four
 //! constructs. A result has the labels of the view clipped as Table does (none where the view
-//! carries none: the Python Table keeps its labels, with sublabels, and clips them itself to the
-//! `span` of the result).
+//! carries none: the Python Table keeps its labels as Python objects and clips them to the `span`
+//! of the result with the label operations of `labels.rs`, which clip the same way).
 
 use std::sync::Arc;
 

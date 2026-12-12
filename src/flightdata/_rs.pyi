@@ -85,3 +85,53 @@ def table_splice(
     """Table.splice(tables): the rows sorted by time, the first table's row at a repeated time, dt
     recalculated; `columns` are the extra columns every table has; the labels clipped (span) to
     the spliced rows."""
+
+# ----------------------------------------------------------------------------- labels
+#
+# The operations of `Label`, `LabelGroup` and `LabelGroups` (flightdata-core's label model, rust/core/src/labels.rs).
+# Each reads the Python label objects it is given (start, stop, sublabels, the key of each), runs one
+# operation of the core and builds new objects of the registered classes from the result. Keys are any
+# hashable. `to_iloc` and `to_t` give numpy scalars as the Python did (np.int64 where a time is a
+# sample, np.float64 between samples), the others Python floats.
+
+type Label = Any
+type LabelGroup = Any
+type LabelGroups = Any
+
+def set_label_classes(label: Any, group: Any, groups: Any) -> None:
+    """Register the classes labels are built from (flightdata.base.table does, once)."""
+def label_slice(label: Label, lo: float, hi: float) -> Label:
+    """Label.slice: clipped to [lo, hi], the sublabels too."""
+def labelgroup_slice(group: LabelGroup, lo: float, hi: float) -> LabelGroup:
+    """LabelGroup.slice: the labels that intersect [lo, hi], clipped, kept if still not empty."""
+def labels_slice(groups: LabelGroups, lo: float, hi: float) -> LabelGroups:
+    """LabelGroups.slice: every group sliced (an empty one is kept)."""
+def label_copy(label: Label) -> Label:
+    """Label.copy: new objects all the way down."""
+def labelgroup_copy(group: LabelGroup) -> LabelGroup:
+    """LabelGroup.copy."""
+def labels_copy(groups: LabelGroups) -> LabelGroups:
+    """LabelGroups.copy."""
+def labelgroup_concat(groups: list[LabelGroup]) -> LabelGroup:
+    """LabelGroup.concat: the labels by name in order of first appearance; one in several groups
+    is widened (no sublabels), one in a single group is the same object."""
+def labels_concat(groups: list[LabelGroups], span: tuple[float, float] | None = None) -> LabelGroups:
+    """LabelGroups.concat, then LabelGroups.slice over `span` where given (Table.splice)."""
+def label_to_iloc(label: Label, t: Any) -> Label:
+    """Label.to_iloc: the row positions of the start and the stop (the last sample that equals it)
+    in t, a Label without sublabels."""
+def labelgroup_to_iloc(group: LabelGroup, t: Any) -> LabelGroup:
+    """LabelGroup.to_iloc."""
+def label_to_t(label: Label, t: Any) -> Label:
+    """Label.to_t: the times at the row positions of the start and stop."""
+def labelgroup_to_t(group: LabelGroup, t: Any) -> LabelGroup:
+    """LabelGroup.to_t."""
+def labelgroup_set_boundaries(group: LabelGroup, stops: Any) -> LabelGroup:
+    """LabelGroup.set_boundaries: the stops of the labels (a label beyond them keeps its stop), as
+    Labels without sublabels; IndexError for fewer stops than labels less one."""
+def labelgroup_set_boundary(group: LabelGroup, key: Any, value: Any, min_duration: float) -> LabelGroup:
+    """LabelGroup.set_boundary: ValueError where the move is refused or the name is not there,
+    IndexError where an index is out of range."""
+def labelgroup_step_boundary(group: LabelGroup, key: Any, steps: float, t: Any, min_len: float) -> LabelGroup:
+    """LabelGroup.step_boundary: the stop of a label and the start of the next stepped by `steps`
+    samples of t, as times; ValueError where either would keep fewer than `min_len` samples."""

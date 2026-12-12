@@ -9,6 +9,7 @@ from typing import Annotated, Literal
 import numpy as np
 import numpy.typing as npt
 import pandas as pd
+from flightdata import _rs
 from geometry import Time
 
 from .label import Label
@@ -73,7 +74,7 @@ class LabelGroup:
             )
 
     def copy(self):
-        return LabelGroup({k: v.copy() for k, v in self.labels.items()})
+        return _rs.labelgroup_copy(self)
 
     @property
     def empty(self):
@@ -116,19 +117,10 @@ class LabelGroup:
 
     @staticmethod
     def concat(*args: list[LabelGroup]):
-        new_labels = {}
-        for lg in args:
-            for k, v in lg.items():
-                if k in new_labels:
-                    new_labels[k] = Label(
-                        min(new_labels[k].start, v.start),
-                        max(new_labels[k].stop, v.stop),
-                    )
-
-                else:
-                    new_labels[k] = v
-
-        return LabelGroup(new_labels)
+        """The labels of the groups by name, in order of first appearance. A label that is in
+        several groups is widened to cover them all (and loses its sublabels); one that is in a
+        single group is copied with its sublabels."""
+        return _rs.labelgroup_concat(list(args))
 
     def is_tesselated(self, t: npt.NDArray | None = None):
         """Check if the labels are tesselated and ordered.
@@ -156,14 +148,8 @@ class LabelGroup:
         return self.filter(lambda v: v.intersects(time.t[0], time.t[-1] + time.dt[-1]))
 
     def slice(self, tstart: float, tstop: float):
-        # in one pass: the labels that intersect, sliced, and kept if still valid
-        out = {}
-        for k, v in self.labels.items():
-            if v.start <= tstop and v.stop > tstart:  # v.intersects(tstart, tstop)
-                sliced = v.slice(tstart, tstop)
-                if sliced.start < sliced.stop:  # sliced.is_valid
-                    out[k] = sliced
-        return LabelGroup(out)
+        """The labels that intersect [tstart, tstop], clipped to it, and kept if still not empty."""
+        return _rs.labelgroup_slice(self, tstart, tstop)
 
     def to_array(self, t: npt.NDArray):
         assert self.is_tesselated(t)
@@ -308,12 +294,7 @@ class LabelGroup:
 
     def set_boundaries(self, stops: list[float]):
         """set the start and stop times of the labels, assumes tesselated"""
-        newlabels = {}
-        for i, (k, v) in enumerate(self.items()):
-            start = stops[i - 1] if i > 0 else v.start
-            stop = stops[i] if i < len(stops) else v.stop
-            newlabels[k] = Label(start, stop)
-        return LabelGroup(newlabels)
+        return _rs.labelgroup_set_boundaries(self, stops)
 
     @staticmethod
     def from_boundaries(t0: Number, bdict: dict[str, Number]):
@@ -324,37 +305,11 @@ class LabelGroup:
 
     def set_boundary(self, key: str | int, value: float, min_duration: int = 0):
         """Set the stop time of a label, and the start of the next label"""
-        index = list(self.keys()).index(key) if isinstance(key, str) else key
-        if (
-            index <= len(self) - 1 - min_duration
-            and self[index].start + min_duration < value
-            and self[index + 1].stop - min_duration >= value
-        ):
-            boundaries = self.boundaries
-            boundaries[index] = value
-            return self.set_boundaries(boundaries)
-        else:
-            raise ValueError(f"Cannot set boundary to {value} for label {key}")
+        return _rs.labelgroup_set_boundary(self, key, value, min_duration)
 
     def step_boundary(self, key: str | int, steps: int, t: npt.NDArray, min_len: int):
         """Step the stop time of a label, and the start of the next label by steps timesteps"""
-        ilg = self.to_iloc(t)
-        iboundaries = np.concatenate([np.array([0]), ilg.boundaries])
-        lengths = [b1 - b0 for b0, b1 in pairwise(iboundaries)]
-        index = list(self.keys()).index(key) if isinstance(key, str) else key
-        #        new_iloc = np.where(t==self[index].stop)[0][0] + steps
-
-        if (
-            lengths[index] + steps + 1 >= min_len
-            and lengths[index + 1] - steps + 1 >= min_len
-        ):
-            ilg[index].stop = ilg[index].stop + steps
-            if index < len(ilg) - 1:
-                ilg[index + 1].start = ilg[index + 1].start + steps
-            return ilg.to_t(t)
-        #            return self.set_boundary(key, t[new_iloc], 0)
-        else:
-            raise ValueError(f"Cannot step boundary for label {key}")
+        return _rs.labelgroup_step_boundary(self, key, steps, t, min_len)
 
     def to_dict(self):
         return {k: v.to_dict() for k, v in self.labels.items()}
@@ -369,10 +324,10 @@ class LabelGroup:
         return LabelGroup({k: Label.from_dict(v) for k, v in data.items()})
 
     def to_iloc(self, t: npt.NDArray):
-        return self.update(lambda v: v.to_iloc(t))
+        return _rs.labelgroup_to_iloc(self, t)
 
     def to_t(self, t: npt.NDArray):
-        return self.update(lambda v: v.to_t(t))
+        return _rs.labelgroup_to_t(self, t)
 
     def split_label(
         self,

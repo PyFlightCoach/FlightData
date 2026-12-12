@@ -8,8 +8,9 @@
 //!
 //! The arguments after the table: the `layout` (which attribute holds each construct and how it
 //! is interpolated), and the names of the extra columns the table carries. `labels` reads the
-//! label groups too and gives them clipped (the Python Table keeps its own, with their
-//! sublabels, and clips them to the range).
+//! label groups too and gives them clipped, as scoring has them (names, starts and stops: no
+//! sublabels). The Python Table keeps its labels as Python objects, with their sublabels, and clips
+//! them to the range with the label operations of `labels.rs` (this crate's `labels` module).
 
 use flightdata_core::py::{read_table, ConSpec, Labels, PyTable, TableRequest};
 use flightdata_core::state::{Error, Extra, Iloc, Kind};
@@ -28,7 +29,7 @@ pyo3::create_exception!(
 );
 
 /// The Python exception of a table error, by its kind.
-fn err(e: Error) -> PyErr {
+pub(crate) fn err(e: Error) -> PyErr {
     match e.kind {
         Kind::Value => PyValueError::new_err(e.msg),
         Kind::Index => PyIndexError::new_err(e.msg),

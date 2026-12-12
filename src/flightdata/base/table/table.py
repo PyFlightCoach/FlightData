@@ -393,7 +393,8 @@ class Table:
     # Time slices, interpolation, splice and iloc are flightdata-core's (flightdata._rs, see
     # docs/plans/rust-engine.md, stage 1c): one call reads the table, computes the rows of every
     # construct and extra column, and the time range the labels are clipped to. The Table keeps
-    # its own labels (with their sublabels) and clips them to that range.
+    # its own labels (with their sublabels) as Python objects and clips them to that range with
+    # LabelGroups.slice, which is flightdata-core's too (labels.rs).
     # ------------------------------------------------------------------------------------
 
     def _rs_layout(self) -> _rs.TableLayout:
@@ -647,7 +648,7 @@ class Table:
         return Cls(
             g.Time._new(data.time),
             *_cons,
-            labels=LabelGroups.concat(*[st.labels for st in sts]).slice(*data.span),
+            labels=_rs.labels_concat([st.labels for st in sts], data.span),  # concat, then slice
             **({"extra": data.extra} if data.extra else {}),
         )
 

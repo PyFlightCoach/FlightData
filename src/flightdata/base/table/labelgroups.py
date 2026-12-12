@@ -7,6 +7,7 @@ from typing import Annotated, Literal
 import numpy as np
 import numpy.typing as npt
 import pandas as pd
+from flightdata import _rs
 from geometry import Time
 from schemas import flightdata as fds
 
@@ -71,7 +72,7 @@ class LabelGroups:
         return self.update(lambda v: v.intersect(t.t[0], t.t[-1] + t.dt[-1]))
 
     def slice(self, tstart: float, tstop: float):
-        return LabelGroups({k: v.slice(tstart, tstop) for k, v in self.lgs.items()})
+        return _rs.labels_slice(self, tstart, tstop)
 
     def scale(self, factor: float):
         return self.update(lambda l: l.scale(factor))
@@ -79,8 +80,8 @@ class LabelGroups:
     def offset(self, offset: float | npt.NDArray):
         return self.update(lambda v: v.offset(offset))
 
-    def copy(self): 
-        return LabelGroups({k: v.copy() for k, v in self.items()})
+    def copy(self):
+        return _rs.labels_copy(self)
 
     def transfer(
         self,
@@ -92,13 +93,9 @@ class LabelGroups:
 
     @staticmethod
     def concat(*args: list[LabelGroups]):
-        newlgs: dict[str, list[LabelGroup]] = {}
-        for lgs in args:
-            for k, v in lgs.items():
-                if k not in newlgs:
-                    newlgs[k] = []
-                newlgs[k].append(v)
-        return LabelGroups({k: LabelGroup.concat(*v) for k, v in newlgs.items()})
+        """The groups of the tables by name, each the concatenation of its groups
+        (LabelGroup.concat)."""
+        return _rs.labels_concat(list(args))
 
     def to_df(self, t: npt.NDArray):
         return pd.DataFrame(
@@ -135,4 +132,8 @@ class LabelGroups:
         """Return only labels that span more than one timestep expanded to cover the removed labels"""
         return LabelGroups({k: LabelGroup.read_array(time, v.to_array(time.t)) for k, v in self.items()})
 
-    
+
+from .label import Label  # noqa: E402
+
+# the label operations (flightdata-core, flightdata._rs) build their results from these classes
+_rs.set_label_classes(Label, LabelGroup, LabelGroups)

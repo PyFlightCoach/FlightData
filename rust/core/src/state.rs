@@ -25,8 +25,8 @@
 //!   compute for the result (whole rows with unchanged time steps) and drops it otherwise.
 //! - `extra`, named per-sample columns that every operation carries like a construct,
 //!   interpolating linearly at new times (`Table.extra`).
-//! - `labels`, the label groups: group name -> ordered labels (name, start, stop). Sublabels
-//!   are not modelled yet; nothing in Rust reads them.
+//! - `labels`, the label groups: group name -> ordered labels (name, start, stop, sublabels), the
+//!   model of `labels.rs`. Scoring reads the element labels without sublabels.
 //!
 //! Plain Rust: no Python, threads, files or clock (rule 11). The optional `py` feature adds the
 //! one function that reads a Python State (`py.rs`).
@@ -88,68 +88,7 @@ impl std::error::Error for Error {}
 
 // ------------------------------------------------------------------------------------ labels
 
-/// A label: the range where it is active (flightdata `Label`, without sublabels).
-#[derive(Clone, Debug, PartialEq)]
-pub struct Label {
-    pub name: Arc<str>,
-    pub start: f64,
-    pub stop: f64,
-}
-
-/// A group of labels in order (flightdata `LabelGroup`).
-#[derive(Clone, Debug, PartialEq)]
-pub struct LabelGroup {
-    pub name: Arc<str>,
-    pub labels: Vec<Label>,
-}
-
-impl LabelGroup {
-    /// LabelGroup.slice(lo, hi): the labels that intersect [lo, hi], clipped to it, kept if
-    /// still not empty.
-    pub fn slice(&self, lo: f64, hi: f64) -> LabelGroup {
-        let labels = self
-            .labels
-            .iter()
-            .filter(|l| l.start <= hi && l.stop > lo)
-            .map(|l| Label { name: l.name.clone(), start: l.start.max(lo), stop: l.stop.min(hi) })
-            .filter(|l| l.start < l.stop)
-            .collect();
-        LabelGroup { name: self.name.clone(), labels }
-    }
-}
-
-/// LabelGroups.slice(lo, hi): every group sliced (a group with no label left is kept).
-pub fn slice_groups(groups: &[LabelGroup], lo: f64, hi: f64) -> Vec<LabelGroup> {
-    groups.iter().map(|g| g.slice(lo, hi)).collect()
-}
-
-/// LabelGroups.concat: the groups of the tables by name in order of first appearance, and in
-/// each the labels by name in order of first appearance, a label in several tables widened to
-/// cover them all.
-pub fn concat_groups(sets: &[&[LabelGroup]]) -> Vec<LabelGroup> {
-    let mut out: Vec<LabelGroup> = Vec::new();
-    for groups in sets {
-        for g in *groups {
-            let at = match out.iter().position(|o| o.name == g.name) {
-                Some(i) => i,
-                None => {
-                    out.push(LabelGroup { name: g.name.clone(), labels: Vec::new() });
-                    out.len() - 1
-                }
-            };
-            for l in &g.labels {
-                match out[at].labels.iter_mut().find(|o| o.name == l.name) {
-                    Some(o) => {
-                        o.start = o.start.min(l.start);
-                        o.stop = o.stop.max(l.stop);
-                    }
-                    None => out[at].labels.push(l.clone()),
-                }
-            }
-        }
-    }
-    out
-}
+pub use crate::labels::{concat_groups, slice_groups, Label, LabelGroup};
 
 // ------------------------------------------------------------------------------------ extra
 

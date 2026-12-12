@@ -263,11 +263,7 @@ fn extra_column<'py>(extra: &Bound<'py, PyAny>, name: &str, n: usize) -> PyResul
 }
 
 fn read_label(name: &Bound<'_, PyAny>, label: &Bound<'_, PyAny>) -> PyResult<Label> {
-    Ok(Label {
-        name: name.extract::<String>()?.into(),
-        start: label.getattr("start")?.extract()?,
-        stop: label.getattr("stop")?.extract()?,
-    })
+    Ok(Label::new(name.extract::<String>()?.into(), label.getattr("start")?.extract()?, label.getattr("stop")?.extract()?))
 }
 
 fn labels(state: &Bound<'_, PyAny>, wanted: &Labels) -> PyResult<Vec<LabelGroup>> {

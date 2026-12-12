@@ -1,6 +1,8 @@
-"""The numpy implementation of Table's time slices, interpolation, splice and iloc, as it was
-before stage 1c of docs/plans/rust-engine.md moved them to flightdata-core, kept as the
-reference the tests compare the Rust against bit for bit (rule 6: numpy code stays only here).
+"""The numpy implementation of Table's time slices, interpolation, splice and iloc, and the Python
+implementation of the label operations (Label, LabelGroup and LabelGroups: slice, concat, copy,
+to_iloc, to_t, set_boundaries, set_boundary, step_boundary), as they were before stage 1c of
+docs/plans/rust-engine.md moved them to flightdata-core, kept as the reference the tests compare
+the Rust against bit for bit (rule 6: the Python code stays only here).
 
 It works on any `flightdata` table (Table, State, Environment, ...) from outside: each function
 takes the table, builds its results with the table's own constructor and geometry's own
@@ -12,8 +14,152 @@ from numbers import Number
 
 import geometry as g
 import numpy as np
-from flightdata.base.table import LabelGroups
+from flightdata.base.table import Label, LabelGroup, LabelGroups
 from flightdata.base.table.table import default_interpolators
+from geometry.utils import get_index, get_value
+
+# ------------------------------------------------------------------------------ labels
+#
+# The label methods exactly as they were, as functions of the label objects (the objects and
+# their other methods, `boundaries`, `keys`, `__getitem__`, are the package's own).
+
+
+def label_slice(self: Label, tstart, tstop) -> Label:
+    return Label(
+        max(self.start, tstart),
+        min(self.stop, tstop),
+        groups_slice(self.sublabels, tstart, tstop) if self.sublabels.lgs else LabelGroups({}),
+    )
+
+
+def label_to_iloc(self: Label, t) -> Label:
+    return Label(get_index(t, self.start), get_index(t, self.stop, direction="backward"))
+
+
+def label_to_t(self: Label, t) -> Label:
+    return Label(get_value(t, self.start), get_value(t, self.stop))
+
+
+def label_copy(self: Label) -> Label:
+    return Label(self.start, self.stop, groups_copy(self.sublabels))
+
+
+def group_slice(self: LabelGroup, tstart, tstop) -> LabelGroup:
+    out = {}
+    for k, v in self.labels.items():
+        if v.start <= tstop and v.stop > tstart:
+            sliced = label_slice(v, tstart, tstop)
+            if sliced.start < sliced.stop:
+                out[k] = sliced
+    return LabelGroup(out)
+
+
+def group_copy(self: LabelGroup) -> LabelGroup:
+    return LabelGroup({k: label_copy(v) for k, v in self.labels.items()})
+
+
+def group_concat(*args) -> LabelGroup:
+    new_labels = {}
+    for lg in args:
+        for k, v in lg.items():
+            if k in new_labels:
+                new_labels[k] = Label(
+                    min(new_labels[k].start, v.start),
+                    max(new_labels[k].stop, v.stop),
+                )
+            else:
+                new_labels[k] = v
+    return LabelGroup(new_labels)
+
+
+def group_to_iloc(self: LabelGroup, t) -> LabelGroup:
+    return LabelGroup({k: label_to_iloc(v, t) for k, v in self.labels.items()})
+
+
+def group_to_t(self: LabelGroup, t) -> LabelGroup:
+    return LabelGroup({k: label_to_t(v, t) for k, v in self.labels.items()})
+
+
+def group_set_boundaries(self: LabelGroup, stops) -> LabelGroup:
+    newlabels = {}
+    for i, (k, v) in enumerate(self.items()):
+        start = stops[i - 1] if i > 0 else v.start
+        stop = stops[i] if i < len(stops) else v.stop
+        newlabels[k] = Label(start, stop)
+    return LabelGroup(newlabels)
+
+
+def group_set_boundary(self: LabelGroup, key, value, min_duration=0) -> LabelGroup:
+    index = list(self.keys()).index(key) if isinstance(key, str) else key
+    if (
+        index <= len(self) - 1 - min_duration
+        and self[index].start + min_duration < value
+        and self[index + 1].stop - min_duration >= value
+    ):
+        boundaries = self.boundaries
+        boundaries[index] = value
+        return group_set_boundaries(self, boundaries)
+    else:
+        raise ValueError(f"Cannot set boundary to {value} for label {key}")
+
+
+def group_step_boundary(self: LabelGroup, key, steps, t, min_len) -> LabelGroup:
+    from itertools import pairwise
+
+    ilg = group_to_iloc(self, t)
+    iboundaries = np.concatenate([np.array([0]), ilg.boundaries])
+    lengths = [b1 - b0 for b0, b1 in pairwise(iboundaries)]
+    index = list(self.keys()).index(key) if isinstance(key, str) else key
+
+    if (
+        lengths[index] + steps + 1 >= min_len
+        and lengths[index + 1] - steps + 1 >= min_len
+    ):
+        ilg[index].stop = ilg[index].stop + steps
+        if index < len(ilg) - 1:
+            ilg[index + 1].start = ilg[index + 1].start + steps
+        return group_to_t(ilg, t)
+    else:
+        raise ValueError(f"Cannot step boundary for label {key}")
+
+
+def groups_slice(self: LabelGroups, tstart, tstop) -> LabelGroups:
+    return LabelGroups({k: group_slice(v, tstart, tstop) for k, v in self.lgs.items()})
+
+
+def groups_copy(self: LabelGroups) -> LabelGroups:
+    return LabelGroups({k: group_copy(v) for k, v in self.items()})
+
+
+def groups_concat(*args) -> LabelGroups:
+    newlgs = {}
+    for lgs in args:
+        for k, v in lgs.items():
+            if k not in newlgs:
+                newlgs[k] = []
+            newlgs[k].append(v)
+    return LabelGroups({k: group_concat(*v) for k, v in newlgs.items()})
+
+
+def groups_set_boundary(self: LabelGroups, group, key, new_t, min_duration) -> LabelGroups:
+    return LabelGroups(
+        {k: group_set_boundary(v, key, new_t, min_duration) if k == group else v for k, v in self.items()}
+    )
+
+
+def groups_set_boundaries(self: LabelGroups, group, boundaries) -> LabelGroups:
+    return LabelGroups(
+        {k: group_set_boundaries(v, boundaries) if k == group else v for k, v in self.items()}
+    )
+
+
+def groups_step_boundary(self: LabelGroups, group, key, steps, t, min_len) -> LabelGroups:
+    return LabelGroups(
+        {k: group_step_boundary(v, key, steps, t, min_len) if k == group else v for k, v in self.items()}
+    )
+
+
+# ------------------------------------------------------------------------------ tables
 
 
 def _interpolator(tab, con: str):
@@ -39,7 +185,7 @@ def interpolate(tab, t):
         return tab.__class__(
             _interpolator(tab, "time")(t),
             splines=splines,
-            labels=tab.labels.copy(),
+            labels=groups_copy(tab.labels),
             **tab._extra_kwargs(_extra(tab, t)),
         )
     return tab.__class__(
@@ -47,7 +193,7 @@ def interpolate(tab, t):
             _interpolator(tab, con.name)(t) if getattr(tab, con.raw_name) is not None else None
             for con in tab._constructs
         ],
-        labels=tab.labels.copy(),
+        labels=groups_copy(tab.labels),
         **tab._extra_kwargs(_extra(tab, t)),
     )
 
@@ -112,13 +258,13 @@ def getitem(tab, sli):
         if 0 <= istart <= istop < len(tab) and splines is None and sli[0] >= 0:
             return _row_slice(
                 tab, sli, istart, istop, head, tail,
-                labels=LabelGroups(tab.labels.slice(np.min(sli), np.max(sli)).lgs),
+                labels=LabelGroups(groups_slice(tab.labels, np.min(sli), np.max(sli)).lgs),
             )
 
     if isinstance(sli, Number | np.ndarray | list):
         sli = np.array(sli)
         sli = np.where(sli < 0, len(tab) + sli, sli)
-        return interpolate(tab, sli).label(tab.labels.slice(np.min(sli), np.max(sli)))
+        return interpolate(tab, sli).label(groups_slice(tab.labels, np.min(sli), np.max(sli)))
 
     raise TypeError(f"Expected Number, slice or array, got {type(sli).__name__}")
 
@@ -136,8 +282,8 @@ def splice(Cls, sts):
     data = data[order, :]
     _, rows = np.unique(data[:, 0], return_index=True)
     start, stop = np.min(rows), np.max(rows) + 1
-    labels = LabelGroups.concat(*[st.labels for st in sts]).slice(
-        data[start, 0], data[stop - 1, 0] + data[stop - 1, 1]
+    labels = groups_slice(
+        groups_concat(*[st.labels for st in sts]), data[start, 0], data[stop - 1, 0] + data[stop - 1, 1]
     )
     extra = {
         k: np.concatenate([st.extra[k] for st in sts])[order][rows] for k in _common_extra(sts)
@@ -177,7 +323,7 @@ def _int_items(tab, sli):
             con.name: getattr(tab, con.raw_name)[sli] if getattr(tab, con.raw_name) is not None else None
             for con in tab._constructs
         },
-        labels=tab.labels.slice(tab.t[start], tab.t[stop - 1] + tab.dt[stop - 1]),
+        labels=groups_slice(tab.labels, tab.t[start], tab.t[stop - 1] + tab.dt[stop - 1]),
         **tab._extra_kwargs(
             {k: v[sli : sli + 1] if isinstance(sli, int) else v[sli] for k, v in tab.extra.items()}
         ),

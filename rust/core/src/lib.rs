@@ -8,6 +8,7 @@
 //! on. They follow the pandas and numpy code of `flightdata.base.table.Table`
 //! operation by operation; the row maths they share with geometry is `geometry-kernels`.
 
+pub mod labels;
 pub mod state;
 pub mod tab;
 pub mod table;

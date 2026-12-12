@@ -6,7 +6,7 @@ from typing import Annotated, Literal
 
 import numpy as np
 import numpy.typing as npt
-from geometry.utils import get_index, get_value
+from flightdata import _rs
 
 
 @dataclass
@@ -42,19 +42,17 @@ class Label:
         return res
 
     def to_iloc(self, t: npt.NDArray):
-        return Label(
-            get_index(t, self.start), get_index(t, self.stop, direction="backward")
-        )
+        """The label at the row positions of its start and stop in t (numpy integers where a
+        time is a sample, the last such sample for the stop, else floats between rows)."""
+        return _rs.label_to_iloc(self, t)
 
     def to_t(self, t: npt.NDArray):
-        return Label(get_value(t, self.start), get_value(t, self.stop))
+        """The label at the times of its row positions in t (the inverse of to_iloc)."""
+        return _rs.label_to_t(self, t)
 
     def slice(self, tstart: float, tstop: float):
-        return Label(
-            max(self.start, tstart),
-            min(self.stop, tstop),
-            self.sublabels.slice(tstart, tstop) if self.sublabels.lgs else LabelGroups({}),
-        )
+        """The label clipped to [tstart, tstop], its sublabels too."""
+        return _rs.label_slice(self, tstart, tstop)
 
     def transfer(
         self,
@@ -106,7 +104,7 @@ class Label:
         return ilab.to_t(t)
 
     def copy(self):
-        return Label(self.start, self.stop, self.sublabels.copy())
+        return _rs.label_copy(self)
 
 
 from .labelgroups import LabelGroups
