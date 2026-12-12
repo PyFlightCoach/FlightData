@@ -1,11 +1,20 @@
-//! flightdata-core: the Table kernels of FlightData (FCScoreFuture docs/plans/rust-engine.md).
-//! Plain Rust: no Python, no threads, files or clock, so it builds for wasm32 and aarch64 (rule
-//! 11). The Python binding module is the `flightdata-py` crate beside it.
+//! flightdata-core: the State model and the Table kernels of FlightData (FCScoreFuture
+//! docs/plans/rust-engine.md). Plain Rust: no Python, no threads, files or clock, so it builds
+//! for wasm32 and aarch64 (rule 11); only the optional `py` feature, the one function that
+//! reads a Python State, uses PyO3 and numpy. The Python binding module is the `flightdata-py`
+//! crate beside it.
 //!
-//! The kernels follow the pandas and numpy code of `flightdata.base.table.Table` operation by
-//! operation; the row maths they share with geometry is `geometry-kernels`.
+//! `state` is the State model and the slicing semantics of `Table` on it; `table` holds the
+//! kernels it is built on. They follow the pandas and numpy code of `flightdata.base.table.Table`
+//! operation by operation; the row maths they share with geometry is `geometry-kernels`.
 
+pub mod state;
 pub mod table;
+
+/// Reading a Python State into a `StateView` (the `py` feature: PyO3 and numpy, so off for the
+/// portable build).
+#[cfg(feature = "py")]
+pub mod py;
 
 /// The version of this crate: the crate version and a hash of its sources (build.rs).
 pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+", env!("FLIGHTDATA_CORE_SOURCE_HASH"));

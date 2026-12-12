@@ -15,6 +15,7 @@ STUB = Path(flightdata.__file__).with_name("_rs.pyi")
 TREE = ast.parse(STUB.read_text())
 
 FUNCTIONS = {n.name: n for n in TREE.body if isinstance(n, ast.FunctionDef)}
+CLASSES = {n.name: n for n in TREE.body if isinstance(n, ast.ClassDef)}
 VALUES = {n.target.id for n in TREE.body if isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name)}
 RUNTIME = {n for n in dir(_rs) if not (n.startswith("__") and n.endswith("__"))}
 
@@ -37,14 +38,27 @@ def test_stub_file_ships():
 
 
 def test_every_runtime_name_is_in_the_stub_and_vice_versa():
-    assert RUNTIME - set(FUNCTIONS) - VALUES == set(), "in flightdata._rs but not in _rs.pyi"
-    assert (set(FUNCTIONS) | VALUES) - RUNTIME == set(), "in _rs.pyi but not in flightdata._rs"
+    stubbed = set(FUNCTIONS) | set(CLASSES) | VALUES
+    assert RUNTIME - stubbed == set(), "in flightdata._rs but not in _rs.pyi"
+    assert stubbed - RUNTIME == set(), "in _rs.pyi but not in flightdata._rs"
 
 
 @pytest.mark.parametrize("name", sorted(FUNCTIONS))
 def test_function_parameters(name):
     assert callable(getattr(_rs, name))
     assert stub_params(FUNCTIONS[name]) == runtime_params(getattr(_rs, name)), name
+
+
+def test_state_data_properties():
+    """The properties of StateData in the stub are the getters of the class."""
+    stub = {n.name for n in CLASSES["StateData"].body if isinstance(n, ast.FunctionDef) and not n.name.startswith("__")}
+    runtime = {n for n in dir(_rs.StateData) if not n.startswith("__")}
+    assert stub == runtime
+
+
+def test_unsupported_is_a_value_error():
+    assert issubclass(_rs.Unsupported, ValueError)
+    assert "Unsupported" in CLASSES
 
 
 def test_kernels_version():

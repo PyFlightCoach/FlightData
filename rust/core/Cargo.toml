@@ -10,6 +10,13 @@ build = "build.rs"
 [lib]
 name = "flightdata_core"
 
+[features]
+# reading a Python State into a StateView (src/py.rs); off by default so that the portability
+# check builds the crate without PyO3 and numpy
+py = ["dep:pyo3", "dep:numpy"]
+
 [dependencies]
 # geometry's row kernels (quaternion slerp, np.interp), so the rows are geometry's own bits
 geometry-kernels = { path = "../../../geometry/rust/kernels", version = "0.1.0" }
+pyo3 = { version = "0.30.1", features = ["abi3-py312"], optional = true }
+numpy = { version = "0.30.0", optional = true }

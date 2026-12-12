@@ -9,6 +9,7 @@
 use numpy::{PyArray1, PyArray2};
 use pyo3::prelude::*;
 
+mod state;
 mod table;
 
 type Arr2<'py> = Bound<'py, PyArray2<f64>>;
@@ -57,5 +58,6 @@ fn _rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(table_splice, m)?)?;
     m.add_function(wrap_pyfunction!(table_slice_time, m)?)?;
     m.add_function(wrap_pyfunction!(table_interpolate, m)?)?;
+    state::register(m)?;
     Ok(())
 }
