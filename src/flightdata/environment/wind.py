@@ -18,6 +18,47 @@ class WindModel:
     def zero():
         return WindModel(lambda h, t=0: 0, "zero", [0, 0])
 
+    @staticmethod
+    def table(heights, wind, times=None):
+        """Wind interpolated linearly from a table against height and, if times
+        are given, time; held at the table's end values outside it.
+
+        Args:
+            heights: (n_h,) increasing heights, in the units the model is called with
+            wind: (n_h, 3), or (n_t, n_h, 3) with times, the wind vector at each
+                point of the table, in the Environment's frame
+            times: (n_t,) increasing times, or None for a wind that is steady
+
+        Returns:
+            WindModel: called with heights (and times) it gives a Point per height.
+        """
+        from scipy.interpolate import RegularGridInterpolator
+
+        h = np.atleast_1d(np.asarray(heights, float))
+        w = np.asarray(wind, float)
+        steady = times is None
+        if steady:
+            w = w.reshape(1, len(h), 3)
+            t = np.zeros(1)
+        else:
+            t = np.atleast_1d(np.asarray(times, float))
+        if w.shape != (len(t), len(h), 3):
+            raise ValueError(f"wind has shape {w.shape}, expected {(len(t), len(h), 3)}")
+        # a single height or time: repeat it so the interpolator has two points
+        if len(h) == 1:
+            h, w = np.r_[h, h + 1], np.concatenate([w, w], axis=1)
+        if len(t) == 1:
+            t, w = np.r_[t, t + 1], np.concatenate([w, w], axis=0)
+        interp = RegularGridInterpolator((t, h), w)
+
+        def func(height, time):
+            hh = np.clip(np.atleast_1d(np.asarray(height, float)), h[0], h[-1])
+            tt = np.broadcast_to(np.clip(np.asarray(time, float), t[0], t[-1]), hh.shape)
+            return Point(interp(np.stack([tt, hh], axis=-1)).reshape(-1, 3))
+
+        args = dict(heights=h.tolist(), wind=w.tolist(), times=None if steady else t.tolist())
+        return WindModel(func, "table", args)
+
 @dataclass
 class WindModelBuilder:
     builder: Callable
