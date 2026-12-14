@@ -609,6 +609,15 @@ class Flight:
         )
 
     @staticmethod
+    def from_tlog(path: str | Path, extra: dict[str, dict[str, str]] | None = None) -> Flight:
+        """Constructor from a MAVLink telemetry log (.tlog, as Mission Planner
+        writes it). See flightdata.flight.mavlink for what telemetry gives.
+        extra: {message type: {column: field}}, raw fields added as columns."""
+        from .mavlink import MavlinkRecord
+
+        return MavlinkRecord.read_tlog(path, extra).flight()
+
+    @staticmethod
     def parse_instances(
         indf: pd.DataFrame, colmap: dict[str, str], instancecol="Instance"
     ):
