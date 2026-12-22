@@ -98,6 +98,16 @@ def test_from_tlog_and_growing(record):
     assert 0.3 < f1.duration / part.flight().duration < 0.7
 
 
+def test_a_recording_without_the_parameters_or_mission():
+    """The ground station had them already when the recording started."""
+    part = MavlinkRecord(EXTRA)
+    for m in _messages():
+        if m.get_type() not in ("PARAM_VALUE", "MISSION_ITEM_INT", "MISSION_ITEM", "MISSION_COUNT"):
+            part.add(m)
+    fl = part.flight()
+    assert fl.duration > 100 and len(fl.parameters) == 0
+
+
 def test_a_reboot_starts_the_record_again():
     rec = MavlinkRecord()
     msgs = _messages()

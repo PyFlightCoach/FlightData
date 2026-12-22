@@ -377,9 +377,9 @@ class MavlinkRecord:
         from .flight import Flight
 
         if not self.params:
-            return Flight.build_cols(time_actual=[], time_flight=[], parameter=[], value=[]).set_index(
-                "time_flight", drop=False
-            )
+            # build_cols drops empty columns, so not with it
+            p = pd.DataFrame({c: pd.Series(dtype=float) for c in ("time_actual", "time_flight", "parameter", "value")})
+            return p.set_index("time_flight", drop=False)
         p = pd.DataFrame(self.params, columns=["arrival", "t", "parameter", "value"])
         arrival, off = self._offsets() if offsets is None else offsets
         p["t"] = p.arrival - np.interp(p.arrival, arrival, off) if len(arrival) else np.nan
