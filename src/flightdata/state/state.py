@@ -174,8 +174,13 @@ class State(Table):
         return plot_regions(self, label, **kwargs)
 
     def extrapolate(self, duration: float, min_len=3) -> State:
-        """Extrapolate the input state assuming uniform circular motion and small angles"""
-        npoints = np.max([int(np.ceil(duration / self.dt[0])), min_len])
+        """Extrapolate the input state assuming uniform circular motion and small angles
+
+        The timestep is that of the state, or 1 / _construct_freq (25 Hz) where it has
+        none: a state of one row, or the last row of a longer one.
+        """
+        dt = self.dt[0] if self.dt[0] > 0 else 1 / State._construct_freq
+        npoints = np.max([int(np.ceil(duration / dt)), min_len])
         time = g.Time.from_t(np.linspace(0, duration, npoints))
         return self.fill(time)
 
@@ -594,9 +599,7 @@ class State(Table):
         """Generate a new section, identical to self, but with a continous rotation integrated"""
 
         superimposed_rotation = (
-            (self.t - self.t[0])
-            * angle
-            / (self.duration if self.duration > 0 else self.dt[0])
+            (self.t - self.t[0]) * angle / (self.duration if self.duration > 0 else 1)
         )
 
         angles = axis.unit().tile(len(self)) * superimposed_rotation

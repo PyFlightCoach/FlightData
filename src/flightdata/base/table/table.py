@@ -428,7 +428,11 @@ class Table:
         newst = sts[0]
         if len(sts) > 1:
             for i, st in enumerate(sts[1:], 1):
-                _t_offset = newst.t[-1] - st.t[0] + (0 if overlap else st.dt[0])
+                _t_offset = newst.t[-1] - st.t[0]
+                if not overlap:
+                    # the last (or only) row of a table has no timestep
+                    steps = [st.dt[0], newst.dt[-2] if len(newst) > 1 else 0]
+                    _t_offset += next((s for s in steps if s > 0), 1 / Cls._construct_freq)
 
                 _st = st.replace(
                     time=st.time + _t_offset, labels=st.labels.offset(_t_offset)

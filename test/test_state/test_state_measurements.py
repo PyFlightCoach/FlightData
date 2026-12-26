@@ -45,30 +45,20 @@ def test_boundary_measure_length(state: State):
     )
 
 
-def test_measure_rate(state: State):
-
-    t0 = state.element.e_1_0.t[0]
-
-    iatt = state.element.e_1_0[0].att.closest_principal()
-
-    t0 = state.element.e_1_0.t[0]
-    t1 = state.element.e_1_0.t[-1]
-
-    assert (
-        (state.boundary_measure("measure_rate", state, iatt, t0, t1 + 0.001) ** 2)[0]
-        < (state.boundary_measure("measure_rate", state, iatt, t0, t1) ** 2)[0]
-    )
-    assert (
-        (state.boundary_measure("measure_rate", state, iatt, t0, t1 - 0.001) ** 2)[0]
-        > (state.boundary_measure("measure_rate", state, iatt, t0, t1) ** 2)[0]
-    )
+def test_measure_rate():
+    line = State.from_transform(vel=g.PX(30)).extrapolate(0.2)
+    roll = line.superimpose_roll(np.pi / 2)
+    assert roll.measure_rate(None) == approx(np.pi / 2 / 0.2)
 
 
 def test_measure_duration(state: State):
-    t0 = state.t[0]
-    t1 = state.t[-1]
+    t0 = state.t[10]
+    t1 = state.t[-10]
 
-    assert state.boundary_measure("measure_duration", state, t0, t1, None, None)[0] == approx(t1 - t0, rel=1e-2)
+    m, dm0, dm1 = state.boundary_measure("measure_duration", t0, t1, None, None)
+    assert m == approx(t1 - t0)
+    assert dm0 == approx(-1, rel=1e-6)  # starting earlier lengthens it
+    assert dm1 == approx(1, rel=1e-6)
 
 
 def test_estimate_wind(state: State):

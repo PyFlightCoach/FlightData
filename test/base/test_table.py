@@ -29,7 +29,7 @@ def test_table_interpolate(table: Table):
 
     t = table.interpolate(2.5)
     assert t.t[0] == 2.5
-    assert t.dt[0] == 0.5
+    assert t.dt[0] == 0  # the last row has no timestep
 
 
 def test_concatenate_tables():
@@ -58,7 +58,7 @@ def test_tab_getslice_interpolate(table):
     assert sli.t[-1] == 4.5
     assert sli.dt[0] == 0.5
     assert sli.dt[-2] == 0.5
-    assert sli.dt[-1] == 0.5
+    assert sli.dt[-1] == 0  # the last row has no timestep
 
 
 def test_df_creates_pd_df(table: Table):
@@ -155,13 +155,20 @@ def test_stack_no_overlap(table: Table):
     tfn = Table.stack(
         [table.label(element="e0"), table.label(element="e1")], overlap=False
     )
-    assert tfn.duration == 2 * table.duration + table.dt[-1]
+    assert tfn.duration == 2 * table.duration + table.dt[0]
     assert len(tfn) == 2 * len(table)
 
     assert "element" in tfn.labels.lgs
     assert tfn.element.e0.duration == table.duration
-    assert tfn.element.e1.t[0] == table.duration + table.dt[-1]
+    assert tfn.element.e1.t[0] == table.duration + table.dt[0]
     assert tfn.element.e1.duration == table.duration
+
+
+def test_stack_no_overlap_single_row(table: Table):
+    """A single row has no timestep, so the one before it (or 25 Hz) is used"""
+    assert Table.stack([table, table.iloc[-1]], overlap=False).t[-1] == 6
+    last = table.iloc[-1]
+    assert Table.stack([last, last], overlap=False).t[-1] == approx(5 + 1 / 25)
 
 
 def test_stack_overlap(table):

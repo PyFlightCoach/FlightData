@@ -23,6 +23,17 @@ def test_extrapolate():
     checks.assert_almost_equal(extrapolated.pos[0], initial.pos)
 
 
+def test_extrapolate_timestep():
+    st = State.from_transform(vel=g.PX(30)).fill(g.Time.from_t(np.linspace(0, 1, 11)))
+    assert len(st.iloc[0].extrapolate(1)) == 10  # its own timestep, 0.1 s
+    assert len(st.iloc[-1].extrapolate(1)) == 25  # the last row has none
+
+
+def test_superimpose_roll_single_row():
+    st = State.from_transform(vel=g.PX(30), rvel=g.P0())
+    checks.assert_almost_equal(st.superimpose_roll(np.pi).att, st.att)
+
+
 def test_extrapolate_rot():
     initial = State.from_transform(
         g.Transformation(g.Euler(np.pi, 0, np.pi / 2)),

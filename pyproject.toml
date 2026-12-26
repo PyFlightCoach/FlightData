@@ -6,9 +6,10 @@ readme = "README.md"
 authors = [{ name = "Thomas David", email = "thomasdavid0@gmail.com" }]
 requires-python = ">=3.12"
 dependencies = [
+    "loguru>=0.7",
     "numpy>=2.1.3",
     "pandas>=3.0.5",
-    "pfc-geometry>=0.2.23",
+    "pfc-geometry>=0.2.25",
     "pfcschemas>=0.1.15",
     "scipy>=1.15.2",
     "simplejson>=3.20.1",
@@ -27,4 +28,4 @@ build-backend = "hatchling.build"
 dataflash = ["ardupilot_log_reader"]
 
 [dependency-groups]
-dev = ["pytest>=8.3.3"]
+dev = ["fastdtw>=0.3.4", "pytest>=8.3.3"]
