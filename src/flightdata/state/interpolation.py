@@ -261,21 +261,20 @@ class RotationInterpolator:
         if self.mode == "RotationSpline":
             self._interpolator = RotationSpline(self.time.t, Rotation(self.att.xyzw))
         elif self.mode == "Slerp":
-            self._interpolator = self.att.slerp(self.time.t, "nearest")
+            self._interpolator = self.att.slerp(self.time.t)
         elif self.mode == "Squad":
             assert self.rvel is not None, (
                 "Rotational velocity must be provided for Squad interpolation"
             )
-            self._interpolator = self.att.squad(self.rvel, self.time)
+            self._interpolator = self.att.squad(self.rvel, self.time.t)
  
     def __call__(
         self,
         t_query: npt.NDArray[np.float64] | float,
         mode: Literal["body", "world"] = "body",
     ) -> tuple[g.Quaternion, g.Point]:
-        """ 
-        TODO check rotationspline mode
-        """
+        """Attitude and angular rate at t_query, held at the ends outside the range.
+        mode is the frame the rate is given in."""
         t_q = np.atleast_1d(t_query).astype(float)
         t_clipped = np.clip(t_q, self.time.t[0], self.time.t[-1])
  
@@ -285,5 +284,7 @@ class RotationInterpolator:
             if mode == "world":
                 rvel = att.transform_point(rvel)
             return att, rvel
-        elif self.mode in ["Slerp", "Squad"]:
+        elif self.mode == "Slerp":
+            return self._interpolator(t_clipped, mode, axis_rates=True)
+        elif self.mode == "Squad":
             return self._interpolator(t_clipped, mode)

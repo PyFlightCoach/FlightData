@@ -5,7 +5,7 @@ import geometry as g
 import numpy as np
 import pandas as pd
 from geometry.checks import assert_almost_equal, assert_equal
-from pytest import fixture, mark
+from pytest import approx, fixture, mark
 
 from flightdata import State
 from flightdata.state.alignment import Alignment
@@ -111,15 +111,20 @@ def test_align():
 
 
 def test_align_resample():
-    from flightanalysis.elements import Elements, Line, Loop
-    itrans = g.Transformation()
-    tp = Elements([Line("l1", 30, 30, 0), Line("l2", 30, 30, np.pi), Line("l3", 30, 30, 0)]).create_templates(itrans)
-    fl = Elements([Line("l1", 30, 70, 0), Line("l2", 30, 70, np.pi), Line("l3", 30, 70, 0)]).create_templates(itrans)
-    tp = State.stack(tp, "element")
-    fl = State.stack(fl, "element").remove_labels()
-    aligmnent = Alignment.align(fl, tp)
+    def line_roll_line(length: float) -> State:
+        line = State.from_transform(vel=g.PX(30)).extrapolate(length / 30)
+        return State.stack([line, line.superimpose_roll(np.pi), line], "element", ["l1", "l2", "l3"])
 
-    assert len(aligmnent.aligned) == len(fl)
+    tp = line_roll_line(30)
+    fl = line_roll_line(70)
+    alignment = Alignment.align(fl.remove_labels(), tp)
+
+    assert len(alignment.aligned) == len(fl)
+    aligned, flown = alignment.aligned.labels.element, fl.labels.element
+    assert list(aligned.keys()) == ["l1", "l2", "l3"]
+    for name, label in flown.items():
+        assert aligned[name].start == approx(label.start, abs=0.081)
+        assert aligned[name].stop == approx(label.stop, abs=0.081)
 
 
 
@@ -147,3 +152,37 @@ def test_state_interpolate():
     assert_almost_equal(st.iloc[0.5].wacc, (st.wacc[0] + st.wacc[1]) / 2, 0.01)
     
     pass
+
+
+def test_scale():
+    st = State.from_transform(vel=g.PX(30), rvel=g.PY(0.5)).extrapolate(2).label(element="e1")
+    big = st.scale(2)
+
+    assert_almost_equal(big.pos, st.pos * 2)
+    assert_almost_equal(big.vel, st.vel * 2)
+    assert_almost_equal(big.rvel, st.rvel)
+    assert_almost_equal(big.zero_g_acc(), st.zero_g_acc() * 2)
+    assert big.labels == st.labels
+    # the same as a loop flown at twice the speed
+    assert_almost_equal(big.acc, State.from_transform(vel=g.PX(60), rvel=g.PY(0.5)).extrapolate(2).acc)
+
+
+def test_scale_leaves_the_lazy_columns(st: State):
+    big = st.scale(2)
+    assert big._vel is None and big._acc is None
+    assert_almost_equal(big.vel, g.PX(20, 5))
+
+
+@mark.parametrize("time_col", ["t", "time_index"])
+def test_from_csv(tmp_path, time_col):
+    line = State.from_transform(vel=g.PX(30)).extrapolate(1)
+    st = State.stack([line, line], "element", ["e1", "e2"]).over_label("manoeuvre", "m1")
+    df = st.to_dataframe(False)
+    df["element"] = ["e1"] * (len(line) - 1) + ["e2"] * len(line)
+    df["manoeuvre"] = "m1"
+    df.rename({"t": time_col}, axis=1).to_csv(tmp_path / "st.csv")
+
+    read = State.from_csv(tmp_path / "st.csv")
+    np.testing.assert_allclose(read.to_numpy(), st.to_numpy())
+    assert list(read.labels.keys()) == ["manoeuvre"]
+    assert read.manoeuvre.m1.labels.element == st.manoeuvre.m1.labels.element

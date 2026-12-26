@@ -3,7 +3,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from functools import cached_property, partial
 from numbers import Number
-from time import time
 from typing import Annotated, ClassVar, Literal, Self
 from xmlrpc.client import boolean
 
@@ -380,23 +379,25 @@ class Table:
     def __repr__(self):
         return str(self)
 
-    def append(self, other, timeoption: str = "dt"):
-        if timeoption in ["now", "t"]:
-            t = np.array([time()]) if timeoption == "now" else other.t
-            dt = other.dt
-            dt[0] = t[0] - self.t[-1]
-            new_time = g.Time(t, dt)
-        elif timeoption == "dt":
-            new_time = g.Time(other.t + self[-1].t - other[0].t + other[0].dt, other.dt)
+    def append(self, other: Self, timeoption: Literal["dt", "t", "now"] = "dt") -> Self:
+        """Add the rows of other after this table's, without labels.
 
-        return self.__class__(
-            pd.concat(
-                [self.data, other.copy(new_time).data], axis=0, ignore_index=True
-            ).set_index("t", drop=False)
-        )
+        timeoption sets their time: "dt" continues one timestep after the last row,
+        "t" keeps other's own times and "now" gives a single row the clock time.
+        """
+        if timeoption == "dt":
+            tab = self.stack([self, other], overlap=False)
+        elif timeoption == "t":
+            tab = self.concatenate([self, other])
+        elif timeoption == "now":
+            assert len(other) == 1, "only a single row can be appended at the time now"
+            tab = self.concatenate([self, other.replace(time=g.Time.now())])
+        else:
+            raise ValueError(f"Unknown timeoption {timeoption}")
+        return tab.remove_labels()
 
     def zero_index(self):
-        return self.shift_time(-self.data.index[0])
+        return self.shift_time(-self.t[0])
 
     def shift_time(self, offset: float):
         """Shift the time of the table by offset seconds"""
@@ -428,7 +429,11 @@ class Table:
         newst = sts[0]
         if len(sts) > 1:
             for i, st in enumerate(sts[1:], 1):
-                _t_offset = newst.t[-1] - st.t[0] + (0 if overlap else st.dt[0])
+                _t_offset = newst.t[-1] - st.t[0]
+                if not overlap:
+                    # the last (or only) row of a table has no timestep
+                    steps = [st.dt[0], newst.dt[-2] if len(newst) > 1 else 0]
+                    _t_offset += next((s for s in steps if s > 0), 1 / Cls._construct_freq)
 
                 _st = st.replace(
                     time=st.time + _t_offset, labels=st.labels.offset(_t_offset)
@@ -529,11 +534,7 @@ class Table:
         )
 
     def shift_labels(self, lg: str, boundaries: list[float]) -> Self:
-        new_lg = self.labels[lg].set_boundaries(boundaries)
-        _newlgs = self.labels.copy()
-        del _newlgs.lgs[lg]
-        _newlgs.lgs[lg] = new_lg
-        return self.__class__(self.data, _newlgs)
+        return self.set_boundaries(lg, boundaries)
 
     def nest_labels(self, **kwargs: dict[str, npt.NDArray]) -> Self:
         first_key = next(iter(kwargs.keys()))
@@ -655,14 +656,12 @@ class Table:
     def move_label(
         self, group: str, name: str, t: float, min_duration: float = 0
     ) -> Self:
-        return self.__class__(self.data).label(
-            self.labels.set_boundary(group, name, t, min_duration)
+        return self.replace(
+            labels=self.labels.set_boundary(group, name, t, min_duration)
         )
 
     def set_boundaries(self, group: str, boundaries: npt.NDArray) -> Self:
-        return self.__class__(self.data).label(
-            self.labels.set_boundaries(group, boundaries)
-        )
+        return self.replace(labels=self.labels.set_boundaries(group, boundaries))
 
 
 @dataclass

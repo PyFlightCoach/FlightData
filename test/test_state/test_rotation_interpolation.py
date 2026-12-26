@@ -163,6 +163,11 @@ class TestSlerpInterpolation:
         att, _ = interp(ts)
         assert att.almost_equal(r, tol=1e-6)
 
+    def test_rate_is_that_of_the_segment(self):
+        r, _, ts = z_axis_keyframes(5, np.pi / 3, 4.0)
+        _, rate = RotationInterpolator(time=make_time(ts), att=r)(np.array([0.5, 2.3]))
+        np.testing.assert_allclose(rate.data, [[0, 0, np.pi / 3]] * 2, atol=1e-8)
+
     def test_output_is_unit_quaternion(self):
         r, _, ts = z_axis_keyframes(5, np.pi / 3, 4.0)
         t = make_time(ts)
@@ -261,16 +266,14 @@ class TestRotationSplineInterpolation:
         att, _ = interp(ts)
         assert att.almost_equal(r, tol=1e-4)
 
-    def test_mode_param_currently_has_no_effect(self):
-        """Documents current (unverified/unfixed) behavior: RotationSpline
-        ignores `mode` entirely, per the NOTE in RotationInterpolator.__call__.
-        This test should be updated (or removed) if/when that frame
-        conversion is implemented and verified -- it exists to make the
-        current limitation visible in CI rather than silently assumed."""
+    def test_rate_frames(self):
+        """The rate is that of the attitude, in the frame mode asks for."""
         r, rvel, ts = multi_axis_keyframes()
         t = make_time(ts)
         interp = RotationInterpolator(time=t, att=r, rvel=rvel, mode="RotationSpline")
-        query = np.linspace(ts[0], ts[-1], 9)
-        _, rate_body = interp(query, "body")
-        _, rate_world = interp(query, "world")
-        np.testing.assert_allclose(rate_body.data, rate_world.data, atol=1e-12)
+        eps = 1e-5
+        query = np.linspace(ts[0], ts[-1], 9)[1:-1] + 0.01  # off the knots
+        before, after = interp(query - eps)[0], interp(query + eps)[0]
+        for mode, rates in (("body", Quaternion.body_axis_rates), ("world", Quaternion.axis_rates)):
+            _, rate = interp(query, mode)
+            np.testing.assert_allclose(rate.data, rates(before, after).data / (2 * eps), atol=1e-4)
