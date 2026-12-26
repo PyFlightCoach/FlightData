@@ -202,16 +202,21 @@ class State(Table):
 
     @staticmethod
     def from_csv(filename) -> State:
+        """Read a csv file of a State's dataframe. Text columns are read as labels."""
         df = pd.read_csv(filename)
 
-        if (
-            "time_index" in df.columns
-        ):  # This is for back compatability with old csv files where time column was labelled differently
-            if "t" in df.columns:
-                df.drop("time_index", axis=1)
-            else:
-                df = df.rename({"time_index": "t"}, axis=1)
-        return State(df.set_index("t", drop=False))
+        if "t" not in df.columns:
+            # old csv files where the time column was labelled differently
+            df = df.rename({"time_index": "t"}, axis=1)
+        df["dt"] = g.Time.from_t(df["t"].to_numpy()).dt
+
+        # other numeric columns are not labels, for instance the index
+        cols = [
+            c
+            for c in df.columns
+            if c in State.get_columns() or not pd.api.types.is_numeric_dtype(df[c])
+        ]
+        return State.from_dict(df[cols].to_dict("records"))
 
     @staticmethod
     def from_flight(flight: Flight, origin: Origin | str | None = None) -> State:
@@ -278,12 +283,12 @@ class State(Table):
         Returns:
             State: State with labelled manoeuvres
         """
-        i0 = self.data.index.get_indexer([t0], "nearest")[0]
+        i0 = int(np.argmin(np.abs(self.t - t0)))
 
-        takeoff = self.data.iloc[0 : int(mans[0].stop) + i0 + 1]
+        takeoff = self.iloc[0 : int(mans[0].stop) + i0]
 
         labels = [mans[0].name]
-        labelled = [State(takeoff).label(**{target_col: labels[0]})]
+        labelled = [takeoff.remove_labels().label(**{target_col: labels[0]})]
         if better_names:
             better_names.append("land")
 
@@ -294,11 +299,9 @@ class State(Table):
             name = better_names[i] if better_names else split_man.name
 
             labelled.append(
-                State(
-                    self.data.iloc[
-                        int(split_man.start) + i0 : int(split_man.stop) + i0 + 1
-                    ]
-                ).label(**{target_col: name})
+                self.iloc[int(split_man.start) + i0 : int(split_man.stop) + i0]
+                .remove_labels()
+                .label(**{target_col: name})
             )
             labels.append(split_man.name)
 
@@ -324,17 +327,17 @@ class State(Table):
         ).label(**self.labels)
 
     def scale(self: State, factor: float) -> State:
-        df = self.data.copy()
-
-        df["x"] *= factor
-        df["y"] *= factor
-        df["z"] *= factor
-
-        df["u"] *= factor
-        df["v"] *= factor
-        df["w"] *= factor
-
-        return State(df, self.labels)
+        """Scale the path about the origin, flown in the same time"""
+        acc = self._acc
+        if acc is not None:
+            # acc includes gravity, which does not scale
+            gravity = self.att.inverse().transform_point(g.PZ(9.81))
+            acc = (acc - gravity) * factor + gravity
+        return self.replace(
+            pos=self.pos * factor,
+            vel=None if self._vel is None else self._vel * factor,
+            acc=acc,
+        )
 
     def mirror_zy(self: State) -> State:
         att = g.Quaternion.from_euler(

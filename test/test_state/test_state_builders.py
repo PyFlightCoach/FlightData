@@ -143,3 +143,19 @@ def test_st_slice():
     st_sliced = st[0.5:3.5]
 #
 #    st_sliced.plot().show(nmodels=100, scale=1)
+
+
+def test_splitter_labels(fcjson_state):
+    fcj_data, st = fcjson_state
+    lab = st.splitter_labels(fcj_data.mans)
+    names = [m.name for m in fcj_data.mans]
+    assert list(lab.labels.manoeuvre.keys()) == names
+    for man in fcj_data.mans:
+        assert lab.labels.manoeuvre[man.name].stop == approx(st.t[int(man.stop)])
+
+
+@fixture
+def fcjson_state():
+    with open("test/data/p23_fc.json") as fp:
+        data = fcj.FCJ.model_validate_json(fp.read())
+    return data, State.from_flight(Flight.from_fc_json(data), Origin.from_fcjson_parameters(data.parameters))

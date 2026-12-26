@@ -298,3 +298,35 @@ def test_step_label(table: Table):
     
     assert step.labels.a.a0.start == 0
     assert step.labels.a.a0.stop == 6
+
+
+def test_zero_index(tab_lab: Table):
+    tab = tab_lab.shift_time(3).zero_index()
+    np.testing.assert_array_equal(tab.t, tab_lab.t)
+    assert tab.labels == tab_lab.labels
+
+
+def test_append(tab_lab: Table, monkeypatch):
+    other = tab_lab.shift_time(10)
+    tab = tab_lab.append(other)
+    np.testing.assert_array_equal(tab.t, np.arange(12))
+    np.testing.assert_array_equal(tab.dt, [1] * 11 + [0])
+    assert len(tab.labels) == 0
+    assert tab_lab.append(tab_lab.iloc[-1]).t[-1] == 6
+
+    np.testing.assert_array_equal(tab_lab.append(other, "t").t, [*range(6), *range(10, 16)])
+
+    monkeypatch.setattr("geometry.time.time", lambda: 7.5)
+    np.testing.assert_array_equal(tab_lab.append(other.iloc[0], "now").t, [*range(6), 7.5])
+    with pytest.raises(AssertionError):
+        tab_lab.append(other, "now")
+
+
+def test_move_boundaries(tab_lab: Table):
+    before = tab_lab.labels.a.boundaries
+    np.testing.assert_array_equal(tab_lab.move_label("a", "a0", 3).labels.a.boundaries, [3, 4, 5])
+    for tab in (tab_lab.set_boundaries("a", [1, 3, 5]), tab_lab.shift_labels("a", [1, 3, 5])):
+        np.testing.assert_array_equal(tab.labels.a.boundaries, [1, 3, 5])
+        assert tab.a.a1.t[0] == 1
+        np.testing.assert_array_equal(tab.t, tab_lab.t)
+    np.testing.assert_array_equal(tab_lab.labels.a.boundaries, before)
