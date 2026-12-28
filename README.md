@@ -17,6 +17,14 @@ The State object is a table representing the position and orientation of the air
 Further documentation will be provided here: https://pfcdocumentation.readthedocs.io/pyflightcoach/flightdata.html
 
 
+### Log scripts
+
+`collect_logs` copies the logs from a memory card (`/media/` by default, or `-f`) into a folder for each date, in the current folder or `-o` (or `$FLIGHT_LOG_DIR`). It never changes the card or overwrites a saved log. `-n` only shows what it would copy.
+
+`flightline` writes a flight line (`.f3a`) from a log in which a switch (channel 6, or `-i`) was held on at the pilot position and then at the centre: `flightline -p 12`. `-c` takes the centre from a second log, and `-d` a heading in degrees.
+
+Both come with `uv tool install "flightdata[dataflash]"`.
+
 ### Installation
 
 ```bash
