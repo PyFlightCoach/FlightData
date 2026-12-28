@@ -95,3 +95,23 @@ def test_collect_dry_run_writes_nothing(tmp_path):
     make_log(card / "00000001.BIN", b"flight")
     assert len(cl.collect(card, dest, dry_run=True)[0]) == 1
     assert not dest.exists()
+
+
+@pytest.mark.parametrize("where", [0, 0.5, 1])
+def test_collect_tells_large_logs_apart(tmp_path, monkeypatch, where):
+    monkeypatch.setattr(cl, "SAMPLE", 4)
+    old = bytearray(b"a" * 100)
+    new = old.copy()
+    new[int(where * 99)] = ord("b")
+    a = make_log(tmp_path / "a.BIN", bytes(old))
+    b = make_log(tmp_path / "b.BIN", bytes(new))
+    assert not cl.same_log(a, b)
+    assert cl.same_log(a, a)
+
+
+def test_collect_full_check_reads_everything(tmp_path, monkeypatch):
+    monkeypatch.setattr(cl, "SAMPLE", 4)
+    a = make_log(tmp_path / "a.BIN", b"a" * 100)
+    b = make_log(tmp_path / "b.BIN", b"a" * 20 + b"b" + b"a" * 79)
+    assert cl.same_log(a, b)
+    assert not cl.same_log(a, b, full=True)
