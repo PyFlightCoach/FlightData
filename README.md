@@ -23,7 +23,7 @@ Further documentation will be provided here: https://pfcdocumentation.readthedoc
 
 `flightline` writes a flight line (`.f3a`) from a log in which a switch (channel 6, or `-i`) was held on at the pilot position and then at the centre: `flightline -p 12`. `-c` takes the centre from a second log, and `-d` a heading in degrees.
 
-Both come with `uv tool install "flightdata[dataflash]"`.
+Install both with `uv tool install "flightdata[dataflash] @ git+https://github.com/PyFlightCoach/FlightData.git"`.
 
 ### Installation
 

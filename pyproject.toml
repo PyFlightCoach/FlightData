@@ -25,7 +25,7 @@ build-backend = "hatchling.build"
 
 
 [project.optional-dependencies]
-dataflash = ["ardupilot_log_reader"]
+dataflash = ["ardupilot_log_reader[pymavlink]"]
 
 [dependency-groups]
 dev = ["fastdtw>=0.3.4", "pytest>=8.3.3"]
