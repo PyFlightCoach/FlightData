@@ -11,6 +11,9 @@ import shutil
 from datetime import datetime
 from pathlib import Path
 
+# How much of the start, middle and end of two logs of the same size is compared.
+SAMPLE = 1 << 20
+
 # A flight controller without a clock stamps its files 1980.
 EARLIEST_DATE = datetime(2010, 1, 1)
 
@@ -26,12 +29,33 @@ def folder_name(log: Path) -> str:
     return date.strftime("%Y_%m_%d") if date >= EARLIEST_DATE else "no_date"
 
 
-def find_copy(log: Path, folder: Path) -> Path | None:
-    """A log in folder with the same contents, whatever it is now called."""
+def same_log(a: Path, b: Path, full: bool = False) -> bool:
+    """Whether two files hold the same log.
+
+    Reading whole logs off a card is slow, so unless full is set only the size
+    and a block at the start, middle and end are compared. These are full of
+    microsecond timestamps, which two different logs do not share.
+    """
+    size = a.stat().st_size
+    if size != b.stat().st_size:
+        return False
+    if full or size <= 3 * SAMPLE:
+        return filecmp.cmp(a, b, shallow=False)
+    with open(a, "rb") as fa, open(b, "rb") as fb:
+        for start in (0, (size - SAMPLE) // 2, size - SAMPLE):
+            fa.seek(start)
+            fb.seek(start)
+            if fa.read(SAMPLE) != fb.read(SAMPLE):
+                return False
+    return True
+
+
+def find_copy(log: Path, folder: Path, full: bool = False) -> Path | None:
+    """A copy of log in folder, whatever it is now called."""
     if not folder.is_dir():
         return None
     return next(
-        (p for p in find_logs(folder) if filecmp.cmp(log, p, shallow=False)), None
+        (p for p in find_logs(folder) if same_log(log, p, full)), None
     )
 
 
@@ -57,7 +81,7 @@ def copy_log(log: Path, target: Path):
         part.unlink(missing_ok=True)
 
 
-def collect(source: Path, dest: Path, subfolder: bool = True, dry_run: bool = False):
+def collect(source: Path, dest: Path, subfolder: bool = True, dry_run: bool = False, full: bool = False):
     """Copy every log under source into dest. Returns (copied, skipped, failed)."""
     copied, skipped, failed = [], [], []
     logs = find_logs(source)
@@ -72,7 +96,7 @@ def collect(source: Path, dest: Path, subfolder: bool = True, dry_run: bool = Fa
                 skipped.append(log)
                 continue
             folder = dest / folder_name(log) if subfolder else dest
-            existing = find_copy(log, folder)
+            existing = find_copy(log, folder, full)
             if existing:
                 print(f"already have {log} as {existing}")
                 skipped.append(log)
@@ -95,6 +119,7 @@ def parse_args(args=None):
     parser.add_argument("-o", "--output", default=os.environ.get("FLIGHT_LOG_DIR", "."), help="folder to save logs to, defaults to $FLIGHT_LOG_DIR or the current folder")
     parser.add_argument("-s", "--subfolder", default=True, action=argparse.BooleanOptionalAction, help="Create a subfolder for each date, defaults to True")
     parser.add_argument("-n", "--dry-run", action="store_true", help="only show what would be copied")
+    parser.add_argument("--full", action="store_true", help="read saved logs in full when checking whether a log is already there")
     return parser.parse_args(args)
 
 
@@ -104,7 +129,7 @@ def main():
     if not source.is_dir():
         raise SystemExit(f"No such folder: {source}")
 
-    copied, skipped, failed = collect(source, Path(args.output), args.subfolder, args.dry_run)
+    copied, skipped, failed = collect(source, Path(args.output), args.subfolder, args.dry_run, args.full)
 
     if not (copied or skipped or failed):
         print(f"No logs found under {source}. Is the card mounted?")
